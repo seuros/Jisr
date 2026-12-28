@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: BSD-3-Clause */
+#include "vendor.h"
+#include <string.h>
+
+size_t vendor_element(uint8_t *out, size_t capacity, uint32_t pen, uint16_t id,
+                      const uint8_t *data, size_t size)
+{
+	if (!out || !data || !pen || !id || !size || size > 2048 || capacity < size + 10)
+		return 0;
+	uint8_t header[] = {
+		0, 37, (uint8_t)((size + 6) >> 8), (uint8_t)(size + 6),
+		(uint8_t)(pen >> 24), (uint8_t)(pen >> 16), (uint8_t)(pen >> 8), (uint8_t)pen,
+		(uint8_t)(id >> 8), (uint8_t)id
+	};
+	memcpy(out, header, sizeof header);
+	memcpy(out + sizeof header, data, size);
+	return sizeof header + size;
+}
