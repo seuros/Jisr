@@ -3,13 +3,14 @@
 #include "metrics.h"
 
 enum { JSR_FULL = 224, JSR_DRIVER = 248 };
+enum { RELEASE_MAX = 32 };
 struct snapshot {
-	struct radio phy[2];
+	struct radio phy[RADIOS];
 	uint64_t ms;
 	unsigned long long total, idle;
 	unsigned uptime, available, memory, speed;
 	int has_uptime, has_cpu;
-	char release[33];
+	char release[RELEASE_MAX + 1];
 };
 struct sampler {
 	struct snapshot last;

@@ -3,6 +3,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+/* Same window as the rollback watchdog in jisr-manage. */
+enum { CONFIRM_MS = 120000, POWER_MAX_DBM = 20 };
 enum { CAN_SSID = 1, CAN_RADIO = 2, CONFIG_REPLY = 45 };
 enum { CHECK=1, APPLY, CONFIRM, CANCEL, EXPIRED, FAILED };
 struct target {

@@ -1,0 +1,94 @@
+#!/usr/bin/ucode
+// SPDX-License-Identifier: BSD-3-Clause
+// Plain text view of nl80211 for the shell tools. A failed dump exits 1.
+'use strict';
+import * as nl from 'nl80211';
+
+const c = nl.const;
+const widths = [ 20, 20, 40, 80, null, 160 ]; // by nl80211_chan_width
+
+function fail(reason) {
+	warn(`jisr-nl80211: ${reason}\n`);
+	exit(1);
+}
+
+function dump(cmd, attrs) {
+	let reply = nl.request(cmd, c.NLM_F_DUMP, attrs);
+	let error = nl.error();
+	if (error)
+		fail(error);
+	// An empty dump, such as an idle radio, has no reply and no error.
+	return reply || [];
+}
+
+function aps(dev) {
+	let found = filter(dump(c.NL80211_CMD_GET_INTERFACE, {}), i =>
+		i.iftype == c.NL80211_IFTYPE_AP && i.wiphy in [ 0, 1 ] && (!dev || i.ifname == dev));
+	return length(found) ? found : fail('no access point');
+}
+
+function channel(mhz) {
+	return mhz == 2484 ? 14 : (mhz - (mhz < 3000 ? 2407 : 5000)) / 5;
+}
+
+function dbm(mbm) {
+	return sprintf('%.2f', (mbm > 0x7fffffff ? mbm - 0x100000000 : mbm) / 100.0);
+}
+
+// Operating channel, width and power, "unknown" where the driver is silent.
+function state(i) {
+	return [
+		i.wiphy_freq ? channel(i.wiphy_freq) : 'unknown',
+		widths[i.channel_width ?? 4] ?? 'unknown',
+		i.wiphy_tx_power_level == null ? 'unknown' : dbm(i.wiphy_tx_power_level)
+	];
+}
+
+function bands(phy) {
+	for (let w in dump(c.NL80211_CMD_GET_WIPHY, { split_wiphy_dump: true }))
+		if (w.wiphy == phy)
+			return filter(w.wiphy_bands ?? [], b => b);
+	fail(`no phy${phy}`);
+}
+
+// Channels usable without radar detection or passive scanning.
+function channels(all) {
+	let usable = [];
+	for (let b in all)
+		for (let f in b.freqs ?? [])
+			if (f?.max_tx_power != null && !f.disabled && !f.no_ir && !f.radar)
+				push(usable, [ channel(f.freq), f.max_tx_power / 100.0 ]);
+	return usable;
+}
+
+switch (ARGV[0]) {
+case 'ap':
+	let ap = aps(ARGV[1] || fail('interface required'))[0];
+	print(join(' ', [ ap.wiphy, ...state(ap) ]), '\n');
+	break;
+case 'channels':
+	for (let ch in channels(bands(+ARGV[1])))
+		printf('%d %d\n', ch[0], ch[1]);
+	break;
+case 'clients':
+	for (let i in aps(ARGV[1]))
+		for (let s in dump(c.NL80211_CMD_GET_STATION, { dev: i.ifname }))
+			printf('%s %s rssi_dbm=%s rx_bytes=%s tx_bytes=%s connected_s=%s\n', i.ifname, s.mac,
+				...map([ 'signal', 'rx_bytes', 'tx_bytes', 'connected_time' ],
+					k => s.sta_info?.[k + '64'] ?? s.sta_info?.[k] ?? 'unknown'));
+	break;
+case 'radios':
+	for (let i in aps())
+		printf('phy=%d dev=%s channel=%s width_mhz=%s driver_dbm=%s\n', i.wiphy, i.ifname, ...state(i));
+	for (let phy in [ 0, 1 ]) {
+		let b = bands(phy);
+		for (let ch in channels(b))
+			printf('phy=%d unrestricted_channel=%d limit_dbm=%.1f\n', phy, ch[0], ch[1]);
+		printf('phy=%d ht40_advertised=%d vht_advertised=%d\n', phy,
+			length(filter(b, x => x.ht_capa & 2)) > 0, length(filter(b, x => x.vht_capa != null)) > 0);
+	}
+	break;
+default:
+	warn('Usage: jisr-nl80211 ap DEV | channels PHY | clients [DEV] | radios\n');
+	exit(2);
+}

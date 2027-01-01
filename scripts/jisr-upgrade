@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: BSD-3-Clause
 set -eu
 umask 077
+max_bytes=$((8 * 1024 * 1024)) # both supported boards have 8 MB of flash
+spare_kib=4096 # left for the running system while the image is in RAM
 case "$1" in verify|flash) ;; *) exit 2 ;; esac
 test "$#" = 4
 for size in "$2" "$3"; do
@@ -10,16 +12,11 @@ for size in "$2" "$3"; do
 done
 key=/etc/jisr/firmware.pub
 test -s "$key"
-dir=/tmp/jisr-pending
-# Hold the lock while working. A directory without an ID belongs to a helper
-# that was killed before it had anything pending.
-exec 8> /tmp/jisr.lock
-flock -n 8
-test -e "$dir/id" || rm -rf "$dir"
-mkdir "$dir"
+. /usr/share/jisr/pending.sh
+reserve
 trap 'rm -rf "$dir"' EXIT
 cd "$dir"
-test -z "$(uci changes)"
+unstaged
 dd bs=1 count="$2" of=manifest 2>/dev/null
 dd bs=1 count="$3" of=signature 2>/dev/null
 usign -V -p "$key" -m manifest -x signature
@@ -32,9 +29,9 @@ test "$target" = "$4"
 test "$target" != "$source"
 case "$bytes" in ''|*[!0-9]*) exit 2 ;; esac
 test "$bytes" -gt 0
-test "$bytes" -le 8388608
+test "$bytes" -le "$max_bytes"
 available=$(awk '/^MemAvailable:/ {print $2}' /proc/meminfo)
-test "$available" -gt "$((bytes / 1024 + 4096))" ||
+test "$available" -gt "$((bytes / 1024 + spare_kib))" ||
 	{ echo "Insufficient RAM for safe staging" >&2; exit 1; }
 head -c "$bytes" > image.bin
 test "$(wc -c < image.bin)" -eq "$bytes"

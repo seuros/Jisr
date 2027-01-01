@@ -1,6 +1,7 @@
 #!/bin/sh
 # SPDX-License-Identifier: BSD-3-Clause
 set -eu
+. /lib/functions/leds.sh
 read -r board </tmp/sysinfo/board_name
 case $board in
 	tplink,tl-wr902ac-v3) leds="green:lan green:power green:usb green:wan green:wlan green:wps" ;;
@@ -11,12 +12,6 @@ esac
 cd /sys/class/leds
 exec 9>/var/lock/jisr-led.lock
 flock 9
-
-timer() {
-	echo timer >"$1/trigger"
-	echo "$2" >"$1/delay_on"
-	echo "$2" >"$1/delay_off"
-}
 
 restore() {
 	trap '' INT TERM HUP
@@ -30,13 +25,11 @@ restore() {
 }
 
 case ${1:-} in
-	discovering) timer green:wps 650 ;;
-	authenticating) timer green:wps 125 ;;
-	lost) echo heartbeat >green:wps/trigger ;;
-	adopted|unmanaged)
-		echo none >green:wps/trigger
-		if [ "$1" = adopted ]; then echo 1; else echo 0; fi >green:wps/brightness
-		;;
+	discovering) led_timer green:wps 650 650 ;;
+	authenticating) led_timer green:wps 125 125 ;;
+	lost) led_set_attr green:wps trigger heartbeat ;;
+	adopted) led_on green:wps ;;
+	unmanaged) led_off green:wps ;;
 	locate)
 		snapshot=$(mktemp)
 		trap 'rm -f "$snapshot"' EXIT
@@ -63,7 +56,7 @@ case ${1:-} in
 			done
 		done >"$snapshot"
 		trap restore EXIT
-		for d in $leds; do timer "$d" 250; done
+		for d in $leds; do led_timer "$d" 250 250; done
 		sleep 10
 		;;
 	*) echo "Usage: jisr-led discovering|authenticating|adopted|lost|unmanaged|locate" >&2; exit 2 ;;

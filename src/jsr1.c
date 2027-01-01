@@ -3,6 +3,16 @@
 #include <string.h>
 #include <time.h>
 
+/* JSR1 validity flags. Field offsets follow the record layout. */
+enum { SYS_UPTIME = 1, SYS_CPU = 2, SYS_MEMORY = 4, SYS_SPEED = 8, SYS_RELEASE = 16 };
+enum {
+	PHY_BAND = 1, PHY_NOISE = 2, PHY_BUSY = 4,
+	PHY_COUNTERS = 8, /* then RX, retries and failures, one bit each */
+	PHY_BSS = 128,
+	PHY_RATES = PHY_BUSY | PHY_COUNTERS * 15 /* need the sampling interval */
+};
+enum { SAMPLE_MAX_MS = 20000, AGE_SLACK_MS = 1000 };
+
 static void put16(unsigned char *p, unsigned v)
 {
 	p[0] = v >> 8;
@@ -61,7 +71,7 @@ void sample_system(struct snapshot *s)
 			v++;
 			n -= 2;
 		}
-		if (n <= 32) memcpy(s->release, v, n);
+		if (n <= RELEASE_MAX) memcpy(s->release, v, n);
 		break;
 	}
 	fclose(f);
@@ -83,24 +93,24 @@ static void system_fields(unsigned char *p, const struct snapshot *s,
 			  const struct snapshot *prev, unsigned dt)
 {
 	unsigned flags = 0, value;
-	if (s->has_uptime) { flags |= 1; put32(p+4, s->uptime); }
+	if (s->has_uptime) { flags |= SYS_UPTIME; put32(p+4, s->uptime); }
 	if (dt && s->has_cpu && prev->has_cpu && s->total > prev->total && s->idle >= prev->idle) {
 		uint64_t total = s->total - prev->total, idle = s->idle - prev->idle;
 		if (idle <= total && ratio(total-idle, 1000, total, &value)) {
-			flags |= 2;
+			flags |= SYS_CPU;
 			put16(p+2, value);
 		}
 	}
 	if (s->memory && s->available <= s->memory) {
-		flags |= 4;
+		flags |= SYS_MEMORY;
 		put32(p+8, s->available);
 		put32(p+12, s->memory);
 	}
-	if (s->speed) { flags |= 8; put32(p+16, s->speed); }
+	if (s->speed) { flags |= SYS_SPEED; put32(p+16, s->speed); }
 	size_t n = strnlen(s->release, sizeof s->release);
-	if (n && n <= 32 && strspn(s->release,
+	if (n && n <= RELEASE_MAX && strspn(s->release,
 	    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._+-") == n) {
-		flags |= 16;
+		flags |= SYS_RELEASE;
 		memcpy(p+20, s->release, n);
 	}
 	put16(p, flags);
@@ -108,13 +118,13 @@ static void system_fields(unsigned char *p, const struct snapshot *s,
 
 static int complete(const struct snapshot *s, const struct radio *r)
 {
-	if (r->health != UP || !r->n || r->n > 8) return 0;
+	if (r->health != UP || !r->n || r->n > BSS_MAX) return 0;
 	unsigned count = 0;
 	for (unsigned i = 0; i < r->n; i++) {
 		const struct bss *b = &r->bss[i];
 		if (!b->index || b->clients > UINT16_MAX) return 0;
 		count += b->clients;
-		for (unsigned j = 0; j < 2; j++)
+		for (unsigned j = 0; j < RADIOS; j++)
 			for (unsigned k = 0; k < s->phy[j].n; k++) {
 				const struct bss *other = &s->phy[j].bss[k];
 				if (b != other && b->index == other->index) return 0;
@@ -153,7 +163,7 @@ static unsigned rates(unsigned char *p, const struct radio *r, const struct radi
 		}
 		if (!b || a->seconds < b->seconds) return 0;
 		uint64_t age = (uint64_t)(a->seconds - b->seconds) * 1000;
-		if (age > dt + 1000 || age + 1000 < dt) return 0;
+		if (age > dt + AGE_SLACK_MS || age + AGE_SLACK_MS < dt) return 0;
 		valid &= a->valid & b->valid;
 		for (unsigned k = 0; k < 4; k++) {
 			uint64_t inc = a->counters[k] - b->counters[k];
@@ -165,7 +175,7 @@ static unsigned rates(unsigned char *p, const struct radio *r, const struct radi
 	unsigned flags = 0, value;
 	for (unsigned k = 0; k < 4; k++)
 		if ((valid & (1u << k)) && ratio(delta[k], k < 2 ? 8000 : 10000, dt, &value)) {
-			flags |= 8u << k;
+			flags |= (unsigned)PHY_COUNTERS << k;
 			put32(p+8+4*k, value);
 		}
 	return flags;
@@ -176,20 +186,19 @@ void jsr_encode(unsigned char *out, const struct snapshot *now, const struct sna
 	memset(out, 0, JSR_FULL);
 	memcpy(out, "JSR1", 4);
 	uint64_t elapsed = now->ms - prev->ms;
-	unsigned dt = prev->ms && elapsed <= 20000 ? elapsed : 0;
+	unsigned dt = prev->ms && elapsed <= SAMPLE_MAX_MS ? elapsed : 0;
 	system_fields(out+20, now, prev, dt);
-	for (unsigned i = 0; i < 2; i++) {
+	for (unsigned i = 0; i < RADIOS; i++) {
 		const struct radio *r = &now->phy[i], *old = &prev->phy[i];
 		unsigned char *p = out + 72 + 76*i;
 		encode_radio(out+4+8*i, r);
 		if (!r->channel) continue;
 		unsigned flags = 0, value;
-		if (r->freq >= 2412 && r->freq <= 2484 && r->channel <= 14) p[2] = 2;
-		if (r->freq >= 5000 && r->freq < 5900 && r->channel > 14) p[2] = 5;
-		if (p[2]) flags |= 1;
-		if (r->noise >= -127 && r->noise < 0) { flags |= 2; p[3] = r->noise; }
+		p[2] = radio_band(r);
+		if (p[2]) flags |= PHY_BAND;
+		if (r->noise >= RSSI_MIN && r->noise < 0) { flags |= PHY_NOISE; p[3] = r->noise; }
 		if (complete(now, r)) {
-			flags |= 128;
+			flags |= PHY_BSS;
 			p[24] = r->n;
 			for (unsigned j = 0; j < r->n; j++) {
 				put32(p+28+6*j, r->bss[j].index);
@@ -200,12 +209,12 @@ void jsr_encode(unsigned char *out, const struct snapshot *now, const struct sna
 			if (r->has_busy && old->has_busy && r->active > old->active &&
 			    r->busy >= old->busy && r->busy-old->busy <= r->active-old->active &&
 			    ratio(r->busy-old->busy, 1000, r->active-old->active, &value)) {
-				flags |= 4;
+				flags |= PHY_BUSY;
 				put16(p+6, value);
 			}
-			if ((flags & 128) && complete(prev, old)) flags |= rates(p, r, old, dt);
+			if ((flags & PHY_BSS) && complete(prev, old)) flags |= rates(p, r, old, dt);
 		}
-		if (flags & 0x7c) put16(p+4, dt);
+		if (flags & PHY_RATES) put16(p+4, dt);
 		put16(p, flags);
 	}
 }

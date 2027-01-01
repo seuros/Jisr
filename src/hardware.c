@@ -14,7 +14,7 @@ int detect_hardware(void)
 	if (!board) {
 		if (!access("/etc/openwrt_release", F_OK)) return -1;
 		/* Deterministic non-OpenWrt profile for the controller tests. */
-		hw = (struct hardware){"Jisr lab", "virtual", "jisr", {13, 10}};
+		hw = (struct hardware){"Jisr lab", "virtual", "jisr", {RADIO_2GHZ, RADIO_5GHZ}};
 		return 0;
 	}
 	int ok = fgets(line, sizeof line, board) != NULL;
@@ -41,8 +41,8 @@ int detect_hardware(void)
 	struct radio radios[2];
 	collect(radios);
 	if (!strcmp(hw.revision, "generic") &&
-	    !((radios[0].bands == 13 && radios[1].bands == 10) ||
-	      (radios[0].bands == 10 && radios[1].bands == 13))) return -1;
+	    !((radios[0].bands == RADIO_2GHZ && radios[1].bands == RADIO_5GHZ) ||
+	      (radios[0].bands == RADIO_5GHZ && radios[1].bands == RADIO_2GHZ))) return -1;
 	for (int i = 0; i < 2; i++) {
 		if (!radios[i].bands) return -1;
 		hw.radio[i] = radios[i].bands;

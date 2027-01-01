@@ -2,8 +2,10 @@
 # SPDX-License-Identifier: BSD-3-Clause
 set -eu
 umask 077
-dir=/tmp/jisr-pending
+. /usr/share/jisr/pending.sh
 delta=/tmp/.uci/wireless
+rollback_s=120 # the controller and jisrd count on the same window
+max_dbm=20
 action=$1
 shift
 
@@ -48,18 +50,21 @@ radio_ready() {
 }
 
 # Live driver state. Zero leaves the channel and width, or the power, unchecked.
-verify_iw() {
-	iw dev "$1" info > "$dir/live"
-	awk -v phy="$2" -v ch="$3" -v w="$4" -v dbm="$5" '
-		$1=="wiphy" { ids++; mapped=(NF==2 && $2 ~ /^[01]$/ && $2==phy) }
-		$1=="type" { types++; ap=(NF==2 && $2=="AP") }
-		$1=="channel" { channels++; tuned=($2==ch && $5=="width:" && $6==w && $7 ~ /^MHz,?$/) }
-		$1=="txpower" {
-			readings++
-			match_power=(NF==3 && $3=="dBm" && $2 ~ /^[0-9]+([.]0+)?$/ && $2==dbm)
-		}
-		END { exit !(ids==1 && mapped && types==1 && ap &&
-			(!ch || (channels==1 && tuned)) && (!dbm || (readings==1 && match_power))) }' "$dir/live"
+verify_live() {
+	local state phy channel width dbm
+	state=$(jisr-nl80211 ap "$1")
+	read -r phy channel width dbm <<EOF
+$state
+EOF
+	test "$phy" = "$2"
+	test "$3" = 0 || test "$channel/$width" = "$3/$4"
+	test "$5" = 0 || test "$dbm" = "$5.00"
+}
+
+# Ask hostapd: an nl80211 station dump that fails looks the same as an idle one.
+idle() {
+	ubus call "hostapd.$1" get_clients > "$dir/clients"
+	test "$(jsonfilter -i "$dir/clients" -e '@.clients')" = '{ }'
 }
 
 case "$action" in
@@ -75,7 +80,7 @@ case "$action" in
 					# The reload is asynchronous; let netifd finish first.
 					wifi status "$radio" > "$dir/status"
 					radio_ready "$radio"
-					verify_iw "$dev" "$phy" "$channel" "$width" "$dbm" ;;
+					verify_live "$dev" "$phy" "$channel" "$width" "$dbm" ;;
 				*) exit 1 ;;
 			esac
 			checked=1
@@ -85,7 +90,10 @@ case "$action" in
 	watch)
 		trap 'watchdog delete || :' EXIT
 		touch "$dir/$id.ready"
-		sleep 120
+		sleep "$rollback_s"
+		# A stalled apply may still publish. Wait for it to finish or die.
+		exec 8> /tmp/jisr.lock
+		flock 8
 		test -f "$dir/id" || exit 0
 		lock
 		# Empty if a confirm or cancel died half way. Reload either way.
@@ -122,16 +130,10 @@ case "$action" in
 esac
 
 test "$#" -gt 0
-# Hold the lock while working. A directory without an ID belongs to a helper
-# that was killed before it had anything pending.
-exec 8> /tmp/jisr.lock
-flock -n 8
-test -e "$dir/id" || rm -rf "$dir"
-mkdir "$dir"
+reserve
 trap 'rm -rf "$dir"' EXIT
 test ! -s "$delta"
-changes=$(uci changes wireless)
-test -z "$changes"
+unstaged wireless
 cp /etc/config/wireless "$dir/wireless"
 revision=$(sha256sum "$dir/wireless")
 revision=${revision%% *}
@@ -156,7 +158,7 @@ EOF
 	test "$tag" = jrc2
 	case "$phy:$band" in [01]:[25]) ;; *) exit 2 ;; esac
 	case "$band:$channel" in 2:1|2:6|2:11|5:36|5:44|[25]:0) ;; *) exit 2 ;; esac
-	case "$power" in [0-9]|1[0-9]|20) ;; *) exit 2 ;; esac
+	case "$power" in [0-9]|[1-9][0-9]) test "$power" -le "$max_dbm" ;; *) exit 2 ;; esac
 	test "$channel:$width:$power" != 0:0:0
 	wifi status > "$dir/status"
 	radio=
@@ -183,24 +185,24 @@ EOF
 		*) exit 2 ;;
 	esac
 	case "$band:$current" in 2:[1-9]|2:1[0-4]|5:[3-9][0-9]|5:1[0-9][0-9]) ;; *) exit 2 ;; esac
-	verify_iw "$iface" "$phy" "$current" "$live" 0
-	iw dev "$iface" station dump > "$dir/stations"
-	test ! -s "$dir/stations"
+	verify_live "$iface" "$phy" "$current" "$live" 0
+	idle "$iface"
 	target=$channel
 	test "$target" != 0 || target=$current
 	wide=$width
 	test "$wide" != 0 || wide=$live
 	case "$band:$target" in 2:1|2:6|2:11|5:36|5:44) ;; *) exit 2 ;; esac
-	# Require an unrestricted frequency and sufficient power on every
-	# 20 MHz subchannel. Unknown iw formats fail closed.
-	iw phy "phy$phy" info > "$dir/limits"
-	first=$target
-	test "$wide" != 80 || first=36
-	awk -v first="$first" -v w="$wide" -v p="$power" '
-		$1=="*" && $3=="MHz" && NF==6 && $5 ~ /^\([0-9]+([.][0-9]+)?$/ && $6=="dBm)" {
-			if (substr($5,2)+0 >= p) ok[$4]=1
-		}
-		END { for (i=0;i<w/20;i++) if (!ok["[" (first+4*i) "]"]) exit 1 }' "$dir/limits"
+	# Every 20 MHz subchannel must be unrestricted and allow the power.
+	jisr-nl80211 channels "$phy" > "$dir/limits"
+	sub=$target
+	test "$wide" != 80 || sub=36
+	end=$((sub + wide / 5)) # channel numbers count in 5 MHz
+	while test "$sub" -lt "$end"; do
+		limit=$(sed -n "s/^$sub //p" "$dir/limits")
+		test -n "$limit"
+		test "$limit" -ge "$power"
+		sub=$((sub + 4))
+	done
 	set --
 	if test "$channel" != 0; then set -- "$radio.channel=$channel"; fi
 	if test "$width" != 0; then set -- "$@" "$radio.htmode=VHT$width"; fi
@@ -271,7 +273,8 @@ for change in "$@"; do
 						if test "$section" = radio0; then other=radio1; fi
 						test "$(stage get "wireless.$other.disabled" 2>/dev/null || echo 0)" = 0
 					fi ;;
-				[25]g:txpower:[1-9]|[25]g:txpower:1[0-9]|[25]g:txpower:20)
+				[25]g:txpower:[1-9]|[25]g:txpower:[1-9][0-9])
+					test "$value" -le "$max_dbm"
 					if test "$jrc" = 0; then
 						dev=$(wifi status "$section" | jsonfilter -e "@.$section.interfaces[*].ifname")
 						case "$dev" in ''|*[!a-zA-Z0-9_.-]*) exit 2 ;; esac
@@ -357,10 +360,10 @@ test ! -s "$delta"
 cmp "$dir/wireless" /etc/config/wireless
 digest "$dir/new" > "$dir/digest"
 # From here on the watchdog owns the cleanup.
-echo "$id" > "$dir/id"
+echo "$id" > "$dir/id.new"
+mv "$dir/id.new" "$dir/id"
 if test "$jrc" = 1; then
-	iw dev "$iface" station dump > "$dir/stations"
-	test ! -s "$dir/stations"
+	idle "$iface"
 fi
 if test ! -s "$dir/verify"; then echo plain > "$dir/verify"; fi
 mv "$dir/verify" "$dir/applied"

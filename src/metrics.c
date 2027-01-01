@@ -7,7 +7,7 @@
 void station(struct radio *r, int signal)
 {
 	r->clients++;
-	if (signal >= -127 && signal < 0) {
+	if (signal >= RSSI_MIN && signal < 0) {
 		r->samples++;
 		r->sum += signal;
 		if (signal < r->weakest) r->weakest = signal;
@@ -65,7 +65,7 @@ void print_survey(void)
 		struct radio *r = &radios[i];
 		if (r->health != UP) continue;
 		printf("%u %d", r->channel < 15 ? 2 : 5, r->weakest);
-		for (unsigned j = 0; j < 7; j++)
+		for (unsigned j = 0; j < SURVEY_CHANNELS; j++)
 			printf(" %d", (int)r->survey[j] - 1);
 		puts("");
 	}

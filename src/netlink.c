@@ -7,6 +7,10 @@
 #include <sys/time.h>
 #include <unistd.h>
 
+/* IEEE 802.11 9.4.2.55.2, supported channel width set. */
+enum { HT_CAP_WIDTH_40 = 2 };
+enum { SURVEY_MIN_MS = 50 };
+
 struct attrs { const unsigned char *data; unsigned len; };
 
 static struct attrs get(struct attrs a, unsigned type)
@@ -53,7 +57,7 @@ static void parse(int cmd, struct attrs a, struct radio *r)
 		}
 		station(r, (signed char)num(s, NL80211_STA_INFO_SIGNAL));
 		struct attrs mac = get(a, NL80211_ATTR_MAC);
-		if (r->tracked < 64 && mac.len == 6 && get(s, NL80211_STA_INFO_CONNECTED_TIME).len == 4) {
+		if (r->tracked < STATIONS_MAX && mac.len == 6 && get(s, NL80211_STA_INFO_CONNECTED_TIME).len == 4) {
 			struct association *sta = &r->assoc[r->tracked++];
 			memcpy(sta->mac, mac.data, 6);
 			sta->signal = (signed char)num(s, NL80211_STA_INFO_SIGNAL);
@@ -77,11 +81,11 @@ static void parse(int cmd, struct attrs a, struct radio *r)
 	}
 	if (cmd == NL80211_CMD_GET_SURVEY) {
 		struct attrs s = get(a, NL80211_ATTR_SURVEY_INFO);
-		static const unsigned freq[] = {2412, 2437, 2462, 5180, 5200, 5220, 5240};
+		static const unsigned freq[SURVEY_CHANNELS] = {2412, 2437, 2462, 5180, 5200, 5220, 5240};
 		unsigned mhz = num(s, NL80211_SURVEY_INFO_FREQUENCY);
 		unsigned long long active = num(s, NL80211_SURVEY_INFO_TIME);
 		unsigned long long busy = num(s, NL80211_SURVEY_INFO_TIME_BUSY);
-		if (active >= 50 && busy <= active && get(s, NL80211_SURVEY_INFO_TIME_BUSY).data)
+		if (active >= SURVEY_MIN_MS && busy <= active && get(s, NL80211_SURVEY_INFO_TIME_BUSY).data)
 			for (unsigned i = 0; i < sizeof freq / sizeof *freq; i++)
 				if (mhz == freq[i]) r->survey[i] = 1 + (unsigned)(100.0 * busy / active);
 		if (!get(s, NL80211_SURVEY_INFO_IN_USE).data || mhz != r->freq) return;
@@ -105,13 +109,13 @@ static void parse(int cmd, struct attrs a, struct radio *r)
 			struct attrs vht = get(band, NL80211_BAND_ATTR_VHT_CAPA);
 			if (ht.len != 2 && vht.len != 4) continue;
 			r->has_caps = 1;
-			if (num(band, NL80211_BAND_ATTR_HT_CAPA) & 2) r->caps |= 1;
-			if (get(band, NL80211_BAND_ATTR_VHT_CAPA).len == 4) r->caps |= 2;
+			if (num(band, NL80211_BAND_ATTR_HT_CAPA) & HT_CAP_WIDTH_40) r->caps |= CAP_HT40;
+			if (get(band, NL80211_BAND_ATTR_VHT_CAPA).len == 4) r->caps |= CAP_VHT;
 		}
-		if (get(bands, NL80211_BAND_2GHZ).data) r->bands |= 13;
-		if (get(bands, NL80211_BAND_5GHZ).data) r->bands |= 10;
+		if (get(bands, NL80211_BAND_2GHZ).data) r->bands |= RADIO_2GHZ;
+		if (get(bands, NL80211_BAND_5GHZ).data) r->bands |= RADIO_5GHZ;
 	} else if (num(a, NL80211_ATTR_IFTYPE) == NL80211_IFTYPE_AP) {
-		if (r->n == 8) { r->health = DEGRADED; return; }
+		if (r->n == BSS_MAX) { r->health = DEGRADED; return; }
 		struct bss *b = &r->bss[r->n++];
 		b->index = num(a, NL80211_ATTR_IFINDEX);
 		b->freq = num(a, NL80211_ATTR_WIPHY_FREQ);
@@ -125,8 +129,8 @@ static void parse(int cmd, struct attrs a, struct radio *r)
 			case NL80211_CHAN_WIDTH_80: b->width=80; break;
 			case NL80211_CHAN_WIDTH_160: b->width=160; break;
 			}
-		if (b->freq >= 2412 && b->freq <= 2484) r->bands |= 13;
-		if (b->freq >= 5000 && b->freq < 5900) r->bands |= 10;
+		if (b->freq >= 2412 && b->freq <= 2484) r->bands |= RADIO_2GHZ;
+		if (b->freq >= 5000 && b->freq < 5900) r->bands |= RADIO_5GHZ;
 		struct attrs ssid = get(a, NL80211_ATTR_SSID);
 		if (ssid.len && ssid.len <= sizeof b->ssid)
 			memcpy(b->ssid, ssid.data, b->len = ssid.len);

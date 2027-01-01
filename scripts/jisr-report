@@ -6,68 +6,14 @@ umask 077
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
-snapshot() {
-	iw dev > "$tmp/dev"
-	awk '/^phy#/ { phy=substr($1,5) }
-	     $1=="Interface" { dev=$2 }
-	     $1=="type" && $2=="AP" && phy~/^[01]$/ && dev~/^[a-zA-Z0-9_.-]+$/ {
-	         print phy,dev
-	     }' "$tmp/dev" > "$tmp/aps"
-	test -s "$tmp/aps"
-}
-
-radios() {
-	snapshot
-	while read -r phy dev; do
-		iw dev "$dev" info > "$tmp/info"
-		awk -v phy="$phy" -v dev="$dev" '
-			BEGIN { ch=w=p="unknown" }
-			$1=="wiphy" && $2==phy { found=1 }
-			$1=="channel" && $5=="width:" { ch=$2; w=$6 }
-			$1=="txpower" && $3=="dBm" { p=$2 }
-			END {
-				if (!found) exit 1
-				print "phy="phy,"dev="dev,"channel="ch,"width_mhz="w,"driver_dbm="p
-			}' "$tmp/info"
-	done < "$tmp/aps"
-	for phy in 0 1; do
-		iw phy "phy$phy" info > "$tmp/phy"
-		awk -v phy="$phy" '
-			/VHT Capabilities/ { vht=1 }
-			/HT20\/HT40/ { ht40=1 }
-			$1=="*" && $3=="MHz" && $4~/^\[[0-9]+\]$/ && NF==6 && $6=="dBm)" {
-				print "phy="phy,"unrestricted_channel="substr($4,2,length($4)-2),"limit_dbm="substr($5,2)
-			}
-			END { print "phy="phy,"ht40_advertised="ht40+0,"vht_advertised="vht+0 }' "$tmp/phy"
-	done
-}
-
-stations() {
-	snapshot
-	while read -r phy dev; do
-		iw dev "$dev" station dump > "$tmp/dump"
-		awk -v dev="$dev" '
-			function emit() {
-				if (mac) print dev,mac,"rssi_dbm="rssi,"rx_bytes="rx,"tx_bytes="tx,"connected_s="age
-			}
-			$1=="Station" { emit(); mac=$2; rssi=rx=tx=age="unknown" }
-			$1=="signal:" { rssi=$2 }
-			$1=="rx" && $2=="bytes:" { rx=$3 }
-			$1=="tx" && $2=="bytes:" { tx=$3 }
-			$1=="connected" && $2=="time:" { age=$3 }
-			END { emit() }' "$tmp/dump"
-	done < "$tmp/aps"
-}
-
 case "$1" in
-	radios) radios ;;
-	clients) stations ;;
+	radios|clients) jisr-nl80211 "$1" ;;
 	events)
 		# First snapshot establishes a baseline. Never infer departures
 		# from a failed dump. Keep no identifiers after the stream ends.
-		stations > "$tmp/last"
+		jisr-nl80211 clients > "$tmp/last"
 		while sleep 5; do
-			stations > "$tmp/now"
+			jisr-nl80211 clients > "$tmp/now"
 			awk -v stamp="$(date +%s)" '
 				FILENAME==ARGV[1] { old[$1" "$2]=1; next }
 				{ k=$1" "$2; if (!(k in old)) print stamp,"associated",k; delete old[k] }
@@ -82,7 +28,7 @@ case "$1" in
 		if test -s /tmp/.uci/wireless; then echo edits=yes; else echo edits=no; fi
 		awk '/^(MemAvailable|MemFree):/ { print }' /proc/meminfo
 		df -k /overlay
-		radios
+		jisr-nl80211 radios
 		jisr-health ;;
 	*) exit 2 ;;
 esac

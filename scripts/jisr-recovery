@@ -2,8 +2,9 @@
 # SPDX-License-Identifier: BSD-3-Clause
 set -eu
 umask 077
-dir=/tmp/jisr-pending
+. /usr/share/jisr/pending.sh
 saved=/etc/jisr/snapshot
+retry_s=1800 # between recoveries of one radio
 revision() {
 	hash=$(sha256sum /etc/config/wireless)
 	echo "${hash%% *}"
@@ -22,14 +23,9 @@ case "$1" in
 	snapshot|restore|recover) ;;
 	*) exit 2 ;;
 esac
-# Hold the lock while working. A directory without an ID belongs to a helper
-# that was killed before it had anything pending.
-exec 8> /tmp/jisr.lock
-flock -n 8
-test -e "$dir/id" || rm -rf "$dir"
-mkdir "$dir"
+reserve
 trap 'rm -rf "$dir"' EXIT
-test -z "$(uci changes wireless)"
+unstaged wireless
 case "$1" in
 	snapshot)
 		mkdir -p "$saved"
@@ -80,8 +76,8 @@ case "$1" in
 		read -r now _ < /proc/uptime
 		now=${now%.*}
 		stamp=/tmp/jisr-last-$radio
-		if test -f "$stamp"; then test "$((now - $(cat "$stamp")))" -ge 1800; fi
-		test -z "$(uci changes wireless)"
+		if test -f "$stamp"; then test "$((now - $(cat "$stamp")))" -ge "$retry_s"; fi
+		unstaged wireless
 		echo "$now" > "$stamp"
 		wifi up "$radio" ;;
 esac

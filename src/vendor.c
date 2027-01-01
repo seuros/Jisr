@@ -1,14 +1,16 @@
 /* SPDX-License-Identifier: BSD-3-Clause */
 #include "vendor.h"
+#include "capwap.h"
 #include <string.h>
 
 size_t vendor_element(uint8_t *out, size_t capacity, uint32_t pen, uint16_t id,
                       const uint8_t *data, size_t size)
 {
-	if (!out || !data || !pen || !id || !size || size > 2048 || capacity < size + 10)
+	if (!out || !data || !pen || !id || !size || size > PACKET_MAX || capacity < size + VENDOR_HEADER)
 		return 0;
 	uint8_t header[] = {
-		0, 37, (uint8_t)((size + 6) >> 8), (uint8_t)(size + 6),
+		0, VENDOR, (uint8_t)((size + VENDOR_HEADER - ELEMENT_HEADER) >> 8),
+		(uint8_t)(size + VENDOR_HEADER - ELEMENT_HEADER),
 		(uint8_t)(pen >> 24), (uint8_t)(pen >> 16), (uint8_t)(pen >> 8), (uint8_t)pen,
 		(uint8_t)(id >> 8), (uint8_t)id
 	};

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "discovery.h"
+#include "capwap.h"
 #include "config.h"
 #include "clients.h"
 #include "txpower.h"
@@ -30,15 +31,20 @@ static int64_t now_ms(void)
 	return (int64_t)t.tv_sec * 1000 + t.tv_nsec / 1000000;
 }
 
+enum { DTLS_MTU = 1200, HANDSHAKE_MS = 10000, REPLY_MS = 3000 };
+enum { CLIENTS_MIN_MS = 1000 }; /* between two client reports */
+enum { ECHO_DEFAULT_SECONDS = 15, RETRY_MAX_SECONDS = 32, FAILURES_BEFORE_BACKUP = 2 };
+
 /* RFC 5415: one four-byte CAPWAP preamble per DTLS datagram. */
+enum { PREAMBLE = 4 };
 static int transmit(void *ctx, const unsigned char *data, size_t len)
 {
 	struct channel *ch = ctx;
-	unsigned char packet[2048] = {1};
-	if (len > sizeof packet - 4)
+	unsigned char packet[PACKET_MAX] = {1};
+	if (len > sizeof packet - PREAMBLE)
 		return MBEDTLS_ERR_SSL_BUFFER_TOO_SMALL;
-	memcpy(packet + 4, data, len);
-	return send(ch->fd, packet, len + 4, 0) == (ssize_t)len + 4 ?
+	memcpy(packet + PREAMBLE, data, len);
+	return send(ch->fd, packet, len + PREAMBLE, 0) == (ssize_t)len + PREAMBLE ?
 		(int)len : MBEDTLS_ERR_SSL_INTERNAL_ERROR;
 }
 
@@ -53,12 +59,13 @@ static int receive(void *ctx, unsigned char *data, size_t size, uint32_t timeout
 		left = timeout;
 	if (poll(&fd, 1, (int)left) <= 0)
 		return MBEDTLS_ERR_SSL_TIMEOUT;
-	unsigned char packet[2049];
+	unsigned char packet[PACKET_MAX + 1];
 	ssize_t n = recv(ch->fd, packet, sizeof packet, 0);
-	if (n <= 4 || n > 2048 || (size_t)n - 4 > size || memcmp(packet, "\1\0\0\0", 4))
+	if (n <= PREAMBLE || n > PACKET_MAX || (size_t)n - PREAMBLE > size ||
+	    memcmp(packet, "\1\0\0\0", PREAMBLE))
 		return MBEDTLS_ERR_SSL_INVALID_RECORD;
-	memcpy(data, packet + 4, n - 4);
-	return (int)n - 4;
+	memcpy(data, packet + PREAMBLE, n - PREAMBLE);
+	return (int)n - PREAMBLE;
 }
 
 #define CHECK(call) do { if ((err = (call)) != 0) goto done; } while (0)
@@ -93,10 +100,10 @@ static int handshake(mbedtls_ssl_context *ssl, mbedtls_ssl_config *conf,
 	if (err) return err;
 	err = mbedtls_ssl_set_hostname(ssl, name);
 	if (err) return err;
-	mbedtls_ssl_set_mtu(ssl, 1200);
+	mbedtls_ssl_set_mtu(ssl, DTLS_MTU);
 	mbedtls_ssl_set_bio(ssl, ch, transmit, NULL, receive);
 	mbedtls_ssl_set_timer_cb(ssl, timer, mbedtls_timing_set_delay, mbedtls_timing_get_delay);
-	ch->deadline = now_ms() + 10000;
+	ch->deadline = now_ms() + HANDSHAKE_MS;
 	return mbedtls_ssl_handshake(ssl);
 }
 
@@ -107,8 +114,8 @@ static int report_clients(mbedtls_ssl_context *control, struct channel *ch,
 			  unsigned interval, const struct radio *initial)
 {
 	int64_t until = now_ms() + interval * 1000;
-	struct radio phy[2];
-	unsigned char buf[2048];
+	struct radio phy[RADIOS];
+	unsigned char buf[PACKET_MAX];
 	int dirty = 1;
 	int64_t next = 0;
 	while (!stopping) {
@@ -119,13 +126,13 @@ static int report_clients(mbedtls_ssl_context *control, struct channel *ch,
 			size_t n = clients_frame(buf, *seq + 1, state, initial ? initial : phy);
 			initial = NULL;
 			dirty = 0;
-			next = now_ms() + 1000;
+			next = now_ms() + CLIENTS_MIN_MS;
 			if (!n) continue;
 			++*seq;
-			ch->deadline = now_ms() + 3000;
+			ch->deadline = now_ms() + REPLY_MS;
 			if (mbedtls_ssl_write(control, buf, n) != (int)n ||
-			    mbedtls_ssl_read(control, buf, sizeof buf) != 16 ||
-			    !progress_response(buf, 16, 9, *seq, NULL, NULL)) return -1;
+			    mbedtls_ssl_read(control, buf, sizeof buf) != MSG_ELEMENTS ||
+			    !progress_response(buf, MSG_ELEMENTS, WTP_EVENT_REQUEST, *seq, NULL, NULL)) return -1;
 			continue;
 		}
 		struct pollfd p = {.fd = dirty ? -1 : *watch, .events = POLLIN};
@@ -151,10 +158,11 @@ static int maintain(mbedtls_ssl_context *control, struct channel *ch,
 	mbedtls_timing_delay_context timer = {0};
 	struct channel peer = {.fd = -1};
 	mbedtls_ssl_init(&data);
-	unsigned char buf[2048], seq = id[0];
-	unsigned char keep[30] = {0,16,0,8,0,0,0,0,0,22,0,35,0,16};
-	memcpy(keep + 14, id, 16);
-	unsigned interval = 15;
+	unsigned char buf[PACKET_MAX], seq = id[0];
+	/* Data channel keep-alive: header, length and one Session ID element. */
+	unsigned char keep[14 + SESSION_ID_SIZE] = {0,16,0,8,0,0,0,0,0,22,0,SESSION_ID,0,SESSION_ID_SIZE};
+	memcpy(keep + 14, id, SESSION_ID_SIZE);
+	unsigned interval = ECHO_DEFAULT_SECONDS;
 	int err = -1, operational = 0;
 	struct transaction transaction = {0};
 	const char *standard = getenv("JISR_STANDARD_POWER");
@@ -162,32 +170,34 @@ static int maintain(mbedtls_ssl_context *control, struct channel *ch,
 	struct clients clients = {0};
 	int watch = -1;
 	/* Configuration Status, Change State, then recurring Echo. */
-	for (unsigned type = 5; !stopping; type = type == 5 ? 11 : 13) {
-		if (type == 13) {
-			peer.deadline = now_ms() + 3000;
+	for (unsigned type = CONFIG_STATUS_REQUEST; !stopping;
+	     type = type == CONFIG_STATUS_REQUEST ? CHANGE_STATE_REQUEST : ECHO_REQUEST) {
+		if (type == ECHO_REQUEST) {
+			peer.deadline = now_ms() + REPLY_MS;
 			err = mbedtls_ssl_write(&data, keep, sizeof keep);
 			if (err != (int)sizeof keep) break;
 			err = mbedtls_ssl_read(&data, buf, sizeof buf);
 			if (err != (int)sizeof keep || memcmp(keep, buf, sizeof keep)) break;
 		}
 		size_t n = progress_request(buf, type, ++seq, controller);
-		ch->deadline = now_ms() + 3000;
+		ch->deadline = now_ms() + REPLY_MS;
 		err = mbedtls_ssl_write(control, buf, n);
 		if (err != (int)n) break;
 		for (unsigned count = 0;; count++) {
 			err = mbedtls_ssl_read(control, buf, sizeof buf);
-			if (!transaction.capabilities || type != 13 || err < 16 || buf[11] != 7) break;
+			if (!transaction.capabilities || type != ECHO_REQUEST ||
+			    err < MSG_ELEMENTS || buf[MSG_TYPE] != CONFIG_UPDATE_REQUEST) break;
 			if (count >= 1) { err = -1; goto done; }
 			int reply = config_request(&transaction, buf, err, now_ms());
 			if (reply) power.answered = 0;
 			else reply = power_request(&power, &transaction, buf, err, now_ms());
 			if (!reply) { err = -1; goto done; }
-			ch->deadline = now_ms() + 3000;
+			ch->deadline = now_ms() + REPLY_MS;
 			err = mbedtls_ssl_write(control, buf, reply);
 			if (err != reply) goto done;
 		}
 		if (err <= 0 || !progress_response(buf, err, type, seq, &interval, &controller->metrics)) break;
-		if (type == 5) {
+		if (type == CONFIG_STATUS_REQUEST) {
 			/* Do not advertise writes without a local transaction backend. */
 			controller->config = transaction.capabilities =
 				access("/usr/sbin/jisr-manage", X_OK) ? 0 : config_offer(buf, err);
@@ -195,12 +205,12 @@ static int maintain(mbedtls_ssl_context *control, struct channel *ch,
 				clients_offer(buf, err, getenv("JISR_PRIVATE_CLIENTS"));
 			if (controller->clients) watch = station_watch();
 		}
-		if (type == 11) {
-			ac.sin_port = htons(5247);
+		if (type == CHANGE_STATE_REQUEST) {
+			ac.sin_port = htons(DATA_PORT);
 			peer.fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
 			if (peer.fd < 0 || connect(peer.fd, (void *)&ac, sizeof ac)) break;
 			CHECK(handshake(&data, conf, &peer, &timer, name));
-		} else if (type == 13) {
+		} else if (type == ECHO_REQUEST) {
 			if (!operational) {
 				state("adopted");
 				*retry = 1;
@@ -233,11 +243,11 @@ done:
 static int attempt(const char *ip, const char *name, const char *serial,
 		   const char *trust, const char *cert, const char *key, unsigned *retry)
 {
-	struct sockaddr_in ac = {.sin_family = AF_INET, .sin_port = htons(5246)}, local;
+	struct sockaddr_in ac = {.sin_family = AF_INET, .sin_port = htons(CONTROL_PORT)}, local;
 	socklen_t len = sizeof local;
-	if (!*name || !*serial || strlen(serial) > 32 ||
+	if (!*name || !*serial || strlen(serial) > SERIAL_MAX ||
 	    inet_pton(AF_INET, ip, &ac.sin_addr) != 1 || !ac.sin_addr.s_addr ||
-	    ntohl(ac.sin_addr.s_addr) >= 0xe0000000u)
+	    ntohl(ac.sin_addr.s_addr) >= INADDR_UNSPEC_GROUP)
 		return 2;
 	struct channel ch = {.fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0)};
 	if (ch.fd < 0 || connect(ch.fd, (void *)&ac, sizeof ac) ||
@@ -271,10 +281,10 @@ static int attempt(const char *ip, const char *name, const char *serial,
 	mbedtls_ssl_conf_authmode(&conf, MBEDTLS_SSL_VERIFY_REQUIRED);
 	mbedtls_ssl_conf_ca_chain(&conf, &ca, NULL);
 	mbedtls_ssl_conf_rng(&conf, mbedtls_ctr_drbg_random, &rng);
-	mbedtls_ssl_conf_read_timeout(&conf, 3000);
+	mbedtls_ssl_conf_read_timeout(&conf, REPLY_MS);
 	CHECK(mbedtls_ssl_conf_own_cert(&conf, &client, &pk));
 	CHECK(handshake(&ssl, &conf, &ch, &timer, name));
-	unsigned char id[16], buf[2048];
+	unsigned char id[SESSION_ID_SIZE], buf[PACKET_MAX];
 	CHECK(mbedtls_ctr_drbg_random(&rng, id, sizeof id));
 	size_t n = join_request(buf, serial, id, &local.sin_addr);
 	err = mbedtls_ssl_write(&ssl, buf, n);
@@ -308,7 +318,7 @@ int join_ac(const char *ip, const char *name, const char *serial,
 	if (backup && !*backup) backup = NULL;
 	struct in_addr addr;
 	if (backup && (inet_pton(AF_INET, backup, &addr) != 1 || !addr.s_addr ||
-	               ntohl(addr.s_addr) >= 0xe0000000u || !strcmp(ip, backup))) {
+	               ntohl(addr.s_addr) >= INADDR_UNSPEC_GROUP || !strcmp(ip, backup))) {
 		fprintf(stderr, "Ignoring invalid backup controller\n");
 		backup = NULL;
 	}
@@ -323,13 +333,13 @@ int join_ac(const char *ip, const char *name, const char *serial,
 		if (getenv("JISR_STATUS")) unlink("/var/run/jisr.status");
 		if (rc == 2 || stopping) break;
 		state("lost");
-		if (backup && ++failures >= 2) {
+		if (backup && ++failures >= FAILURES_BEFORE_BACKUP) {
 			endpoint = endpoint == ip ? backup : ip;
 			fprintf(stderr, "Switching controller to %s\n", endpoint);
 			failures = 0;
 		}
 		if (!stopping) sleep(retry);
-		if (retry < 32) retry *= 2;
+		if (retry < RETRY_MAX_SECONDS) retry *= 2;
 	}
 	state("unmanaged");
 	return stopping ? 0 : rc;

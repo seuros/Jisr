@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=jisr
-PKG_VERSION:=0.53.0
+PKG_VERSION:=0.54.0
 PKG_RELEASE:=1
 PKG_LICENSE:=BSD-3-Clause
 JISR_ROOT:=$(realpath $(CURDIR)/../..)
@@ -14,7 +14,7 @@ define Package/jisr
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Jisr CAPWAP agent
-  DEPENDS:=+libmbedtls +iw +usign
+  DEPENDS:=+libmbedtls +ucode +ucode-mod-nl80211 +usign
 endef
 
 define Package/jisr/conffiles
@@ -34,7 +34,7 @@ define Build/Compile
 endef
 
 define Package/jisr/install
-	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/config
+	$(INSTALL_DIR) $(1)/usr/sbin $(1)/usr/share/jisr $(1)/etc/init.d $(1)/etc/config
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/jisrd $(1)/usr/sbin/
 	$(INSTALL_BIN) $(JISR_ROOT)/scripts/jisr-led $(1)/usr/sbin/
 	$(INSTALL_BIN) $(JISR_ROOT)/scripts/jisr-manage $(1)/usr/sbin/
@@ -45,6 +45,8 @@ define Package/jisr/install
 	$(INSTALL_BIN) $(JISR_ROOT)/scripts/jisr-identity $(1)/usr/sbin/
 	$(INSTALL_BIN) $(JISR_ROOT)/scripts/jisr-recovery $(1)/usr/sbin/
 	$(INSTALL_BIN) $(JISR_ROOT)/scripts/jisr-mobility $(1)/usr/sbin/
+	$(INSTALL_BIN) $(JISR_ROOT)/scripts/jisr-nl80211 $(1)/usr/sbin/
+	$(INSTALL_DATA) $(JISR_ROOT)/scripts/pending.sh $(1)/usr/share/jisr/
 	$(INSTALL_BIN) ./jisr.init $(1)/etc/init.d/jisr
 	$(INSTALL_CONF) ./jisr.config $(1)/etc/config/jisr
 endef

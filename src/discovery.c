@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "discovery.h"
+#include "capwap.h"
 #include "config.h"
 #include "hardware.h"
 #include "metrics.h"
@@ -27,13 +28,13 @@ static unsigned char *element(unsigned char *p, unsigned type,
 {
 	write16(p, type);
 	write16(p + 2, size);
-	memcpy(p + 4, value, size);
-	return p + 4 + size;
+	memcpy(p + ELEMENT_HEADER, value, size);
+	return p + ELEMENT_HEADER + size;
 }
 
 static unsigned char *private(unsigned char *p, unsigned id, const void *value, size_t size)
 {
-	return p + vendor_element(p, size + 10, JISR_PEN, id, value, size);
+	return p + vendor_element(p, size + VENDOR_HEADER, JISR_PEN, id, value, size);
 }
 
 static unsigned char *version(unsigned char *p, unsigned type, const char *text)
@@ -42,43 +43,43 @@ static unsigned char *version(unsigned char *p, unsigned type, const char *text)
 	return element(p + 4, type, text, strlen(text));
 }
 
-/* Both callers provide 2048 bytes. Hostname <= 63, serial <= 32. */
-static size_t request(unsigned char buf[static 2048], unsigned char seq,
+/* Hostname <= 63, serial <= SERIAL_MAX: always fits. */
+static size_t request(unsigned char buf[static PACKET_MAX], unsigned char seq,
 		      const char *serial, const unsigned char *id, const void *ipv4)
 {
-	unsigned char *p = buf + 16;
-	memcpy(buf, (unsigned char[]){0,16,0,0,0,0,0,0,0,0,0,1,seq,0,0,0}, 16);
+	unsigned char *p = buf + MSG_ELEMENTS;
+	memcpy(buf, (unsigned char[]){0,16,0,0,0,0,0,0,0,0,0,DISCOVERY_REQUEST,seq,0,0,0}, MSG_ELEMENTS);
 	if (id) {
-		buf[11] = 3;
-		p = element(p, 28, "unknown", 7);
-		p = element(p, 45, hw.hostname, strlen(hw.hostname));
-		p = element(p, 35, id, 16);
-		p = element(p, 53, "\0", 1);
-		p = element(p, 30, ipv4, 4);
+		buf[MSG_TYPE] = JOIN_REQUEST;
+		p = element(p, LOCATION_DATA, "unknown", 7);
+		p = element(p, WTP_NAME, hw.hostname, strlen(hw.hostname));
+		p = element(p, SESSION_ID, id, SESSION_ID_SIZE);
+		p = element(p, ECN_SUPPORT, "\0", 1);
+		p = element(p, LOCAL_IPV4, ipv4, 4);
 	} else {
-		p = element(p, 20, "\x01", 1); /* configured AC */
+		p = element(p, DISCOVERY_TYPE, "\x01", 1); /* configured AC */
 	}
 
 	unsigned char *board = p;
-	write16(p, 38);
+	write16(p, WTP_BOARD_DATA);
 	memset(p + 4, 0, 4); /* unspecified vendor */
 	p = element(p + 8, 0, hw.model, strlen(hw.model));
 	p = element(p, 1, serial, strlen(serial));
-	write16(board + 2, p - board - 4);
+	write16(board + 2, p - board - ELEMENT_HEADER);
 
 	unsigned char *desc = p;
-	write16(p, 39);
+	write16(p, WTP_DESCRIPTOR);
 	/* two radios, one binding (IEEE 802.11), CCMP */
 	memcpy(p + 4, (unsigned char[]){2,2,1,1,0,8}, 6);
 	p = version(p + 10, 0, hw.revision);
 	p = version(p, 1, "Jisr " JISR_VERSION);
 	p = version(p, 2, "unknown");
-	write16(desc + 2, p - desc - 4);
-	p = element(p, 41, "\x02", 1); /* local bridging only */
-	p = element(p, 44, "\0", 1);   /* local MAC */
-	for (unsigned char i = 0; i < 2; i++)
-		p = element(p, 1048, (unsigned char[]){i + 1, 0, 0, 0, hw.radio[i]}, 5);
-	write16(buf + 13, p - buf - 13);
+	write16(desc + 2, p - desc - ELEMENT_HEADER);
+	p = element(p, WTP_TUNNEL_MODE, "\x02", 1); /* local bridging only */
+	p = element(p, WTP_MAC_TYPE, "\0", 1);   /* local MAC */
+	for (unsigned char i = 0; i < RADIOS; i++)
+		p = element(p, WTP_RADIO_INFO, (unsigned char[]){i + 1, 0, 0, 0, hw.radio[i]}, 5);
+	write16(buf + MSG_LENGTH, p - buf - MSG_LENGTH);
 	return p - buf;
 }
 
@@ -90,28 +91,33 @@ size_t join_request(unsigned char *buf, const char *serial, const unsigned char 
 
 static int header(const unsigned char *p, size_t n, unsigned type, unsigned char seq)
 {
-	return n >= 16 && !memcmp(p, (unsigned char[]){0,16,0,0,0,0,0,0,0,0,0}, 11)
-		&& p[11] == type && p[12] == seq && read16(p + 13) == n - 13 && !p[15];
+	return n >= MSG_ELEMENTS && !memcmp(p, (unsigned char[]){0,16,0,0,0,0,0,0,0,0,0}, MSG_TYPE)
+		&& p[MSG_TYPE] == type && p[MSG_SEQ] == seq
+		&& read16(p + MSG_LENGTH) == n - MSG_LENGTH && !p[MSG_FLAGS];
 }
+
+/* JRT1 flags: which fields of a radio record are valid. */
+enum { DRIVER_POWER = 1, DRIVER_WIDTH = 2, DRIVER_CAPS = 4, DRIVER_RECORD = 8 };
+enum { POWER_LIMIT = 10000 }; /* hundredths of a dBm */
 
 static void driver_record(unsigned char *p, const struct radio *r, unsigned id)
 {
-	memset(p,0,8);
+	memset(p,0,DRIVER_RECORD);
 	p[0]=id;
-	int low = r->freq >= 2412 && r->freq <= 2484 && r->channel <= 14;
-	if (!r->channel || (!low && !(r->freq >= 5000 && r->freq < 5900 && r->channel > 14))) return;
-	if (r->has_caps) { p[1]=4; p[6]=r->caps & 3; }
+	unsigned band = radio_band(r);
+	if (!r->channel || !band) return;
+	if (r->has_caps) { p[1]=DRIVER_CAPS; p[6]=r->caps & (CAP_HT40 | CAP_VHT); }
 	if (!r->n) return;
-	int power=r->bss[0].power, valid=power >= -10000 && power <= 10000;
+	int power=r->bss[0].power, valid=power >= -POWER_LIMIT && power <= POWER_LIMIT;
 	unsigned width=r->bss[0].width;
 	for (unsigned i=0; i<r->n; i++) {
 		const struct bss *b=&r->bss[i];
 		if (!b->has_power || b->power!=power) valid=0;
 		if (b->width!=width) width=0;
 	}
-	if (valid) { p[1]|=1; write16(p+2,(uint16_t)power); }
-	if (width==20 || width==40 || (!low && (width==80 || width==160))) {
-		p[1]|=2;
+	if (valid) { p[1]|=DRIVER_POWER; write16(p+2,(uint16_t)power); }
+	if (width==20 || width==40 || (band==5 && (width==80 || width==160))) {
+		p[1]|=DRIVER_WIDTH;
 		write16(p+4,width);
 	}
 }
@@ -119,30 +125,30 @@ static void driver_record(unsigned char *p, const struct radio *r, unsigned id)
 size_t progress_request(unsigned char *buf, unsigned type, unsigned char seq,
 			    struct ac_name *ac)
 {
-	memset(buf, 0, 16);
+	memset(buf, 0, MSG_ELEMENTS);
 	buf[1] = 16;
-	buf[11] = type;
-	buf[12] = seq;
-	unsigned char *p = buf + 16;
-	if (type == 5) {
+	buf[MSG_TYPE] = type;
+	buf[MSG_SEQ] = seq;
+	unsigned char *p = buf + MSG_ELEMENTS;
+	if (type == CONFIG_STATUS_REQUEST) {
 		memset(&ac->sampler,0,sizeof ac->sampler);
 		ac->metrics=ac->config=ac->clients=0;
-		p = element(p, 4, ac->bytes, ac->length);
-		p = element(p, 36, "\0\x78", 2);
-		p = element(p, 48, (unsigned char[15]){0}, 15);
-		for (unsigned char i = 1; i <= 2; i++)
-			p = element(p, 31, (unsigned char[]){i, 1}, 2);
-	} else if (type == 11) {
-		p = element(p, 33, (unsigned char[4]){0}, 4);
-		for (unsigned char i = 1; i <= 2; i++)
-			p = element(p, 32, (unsigned char[]){i, 1, 0}, 3);
+		p = element(p, AC_NAME, ac->bytes, ac->length);
+		p = element(p, STATISTICS_TIMER, "\0\x78", 2);
+		p = element(p, WTP_REBOOT_STATS, (unsigned char[15]){0}, 15);
+		for (unsigned char i = 1; i <= RADIOS; i++)
+			p = element(p, RADIO_ADMIN_STATE, (unsigned char[]){i, 1}, 2);
+	} else if (type == CHANGE_STATE_REQUEST) {
+		p = element(p, RESULT_CODE, (unsigned char[4]){0}, 4);
+		for (unsigned char i = 1; i <= RADIOS; i++)
+			p = element(p, RADIO_OPER_STATE, (unsigned char[]){i, 1, 0}, 3);
 		if (ac->config & CAN_SSID) {
 			p = private(p, ID_JSC1, "JSC1", 4);
 			if (ac->config & CAN_RADIO) p = private(p, ID_JRC2, "JRC2", 4);
 		}
 		if (ac->metrics == JSR_DRIVER) p = private(p, ID_JRT1, "JRT1", 4);
 		if (ac->clients) p = private(p, ID_JST1, "JST1", 4);
-	} else if (type == 13 && ac->metrics) {
+	} else if (type == ECHO_REQUEST && ac->metrics) {
 		struct sampler *s = &ac->sampler;
 		if (!s->size || s->seq != seq) {
 			struct snapshot now = {0};
@@ -155,14 +161,16 @@ size_t progress_request(unsigned char *buf, unsigned type, unsigned char seq,
 		}
 		p = private(p, ID_JSR1, s->cached, s->size);
 		if (ac->metrics == JSR_DRIVER) {
-			unsigned char value[20]="JRT1";
-			for (unsigned i=0;i<2;i++) driver_record(value+4+8*i,&s->last.phy[i],i);
+			unsigned char value[4+RADIOS*DRIVER_RECORD]="JRT1";
+			for (unsigned i=0;i<RADIOS;i++) driver_record(value+4+DRIVER_RECORD*i,&s->last.phy[i],i);
 			p = private(p, ID_JRT1, value, sizeof value);
 		}
 	}
-	write16(buf + 13, p - buf - 13);
+	write16(buf + MSG_LENGTH, p - buf - MSG_LENGTH);
 	return p - buf;
 }
+
+enum { ECHO_MAX_SECONDS = 20 };
 
 int progress_response(const unsigned char *p, size_t n, unsigned type, unsigned char seq,
 		      unsigned *interval, int *metrics)
@@ -172,72 +180,72 @@ int progress_response(const unsigned char *p, size_t n, unsigned type, unsigned 
 	unsigned timers = 0, magic = 0;
 	unsigned bases=0, offers=0, driver=0;
 	const unsigned char *end = p + n;
-	for (p += 16; p < end;) {
-		if (end - p < 4) return 0;
+	for (p += MSG_ELEMENTS; p < end;) {
+		if (end - p < ELEMENT_HEADER) return 0;
 		unsigned tag = read16(p), len = read16(p + 2);
-		p += 4;
+		p += ELEMENT_HEADER;
 		if (end - p < len) return 0;
-		unsigned id = type == 5 ? vendor_id(tag, p, len) : 0;
+		unsigned id = type == CONFIG_STATUS_REQUEST ? vendor_id(tag, p, len) : 0;
 		if (id == ID_JSR1) {
 			bases++;
-			magic = len == 10 && !memcmp(p + 6, "JSR1", 4);
+			magic = len == OFFER_SIZE && !memcmp(p + 6, "JSR1", 4);
 		} else if (id == ID_JRT1) {
 			offers++;
-			driver = len == 10 && !memcmp(p + 6, "JRT1", 4);
+			driver = len == OFFER_SIZE && !memcmp(p + 6, "JRT1", 4);
 		}
-		if (tag == 33 && (len != 4 || read16(p) || read16(p + 2)))
+		if (tag == RESULT_CODE && (len != 4 || read16(p) || read16(p + 2)))
 			return 0;
-		if (tag == 12 && type == 5) {
+		if (tag == CAPWAP_TIMERS && type == CONFIG_STATUS_REQUEST) {
 			if (timers || len != 2 || !p[1]) return 0;
 			timers = p[1];
 		}
 		p += len;
 	}
-	if (type == 5) {
+	if (type == CONFIG_STATUS_REQUEST) {
 		if (!timers) return 0;
 		*metrics = bases == 1 && magic ? JSR_FULL : 0;
 		if (*metrics && offers == 1 && driver) *metrics = JSR_DRIVER;
-		*interval = timers > 20 ? 20 : timers;
+		*interval = timers > ECHO_MAX_SECONDS ? ECHO_MAX_SECONDS : timers;
 	}
 	return 1;
 }
 
 int response(const unsigned char *p, size_t n, unsigned char seq, struct ac_name *joining)
 {
-	if (!header(p, n, joining ? 4 : 2, seq))
+	if (!header(p, n, (joining ? JOIN_REQUEST : DISCOVERY_REQUEST) + 1, seq))
 		return 0;
 	const unsigned char *end = p + n;
 	char name[513] = {0}, ip[INET_ADDRSTRLEN] = {0};
 	int descriptor = 0, success = 0, ecn = 0, local = 0;
-	for (p += 16; p < end;) {
-		if (end - p < 4)
+	for (p += MSG_ELEMENTS; p < end;) {
+		if (end - p < ELEMENT_HEADER)
 			return 0;
 		unsigned type = read16(p), len = read16(p + 2);
-		p += 4;
+		p += ELEMENT_HEADER;
 		if (end - p < len)
 			return 0;
 		switch (type) {
-		case 33:
+		case RESULT_CODE:
 			if (success || len != 4 || memcmp(p, "\0\0\0\0", 4))
 				return 0;
 			success = 1;
 			break;
-		case 53:
+		case ECN_SUPPORT:
 			if (ecn || len != 1 || *p > 1)
 				return 0;
 			ecn = 1;
 			break;
-		case 30:
+		case LOCAL_IPV4:
 			if (local || len != 4)
 				return 0;
 			local = 1;
 			break;
-		case 1:
+		case AC_DESCRIPTOR:
 			if (descriptor || len < 12)
 				return 0;
 			descriptor = 1;
 			break;
-		case 4:
+		case AC_NAME:
 			if (name[0] || !len || len >= sizeof name)
 				return 0;
 			if (joining) {
@@ -247,7 +255,7 @@ int response(const unsigned char *p, size_t n, unsigned char seq, struct ac_name
 			for (unsigned i = 0; i < len; i++)
 				name[i] = p[i] >= 32 && p[i] < 127 ? p[i] : '?';
 			break;
-		case 10:
+		case CONTROL_IPV4:
 			if (len != 6)
 				return 0;
 			if (!ip[0])
@@ -267,14 +275,14 @@ int response(const unsigned char *p, size_t n, unsigned char seq, struct ac_name
 
 int discover(const char *address, const char *serial)
 {
-	struct sockaddr_in ac = {.sin_family = AF_INET, .sin_port = htons(5246)};
+	struct sockaddr_in ac = {.sin_family = AF_INET, .sin_port = htons(CONTROL_PORT)};
 	if (inet_pton(AF_INET, address, &ac.sin_addr) != 1 ||
-	    !ac.sin_addr.s_addr || ntohl(ac.sin_addr.s_addr) >= 0xe0000000u ||
-	    !*serial || strlen(serial) > 32) {
+	    !ac.sin_addr.s_addr || ntohl(ac.sin_addr.s_addr) >= INADDR_UNSPEC_GROUP ||
+	    !*serial || strlen(serial) > SERIAL_MAX) {
 		fputs("Expected a unicast IPv4 address and 1-32 byte serial\n", stderr);
 		return 2;
 	}
-	unsigned char buf[2048], seq = (unsigned char)getpid();
+	unsigned char buf[PACKET_MAX], seq = (unsigned char)getpid();
 	size_t len = request(buf, seq, serial, NULL, NULL);
 	struct timeval timeout = {.tv_sec = 3};
 	int fd = socket(AF_INET, SOCK_DGRAM, 0);

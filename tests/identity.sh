@@ -6,7 +6,8 @@ t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 export t PATH="$t:$PATH"
 mkdir "$t/config" "$t/init.d" "$t/jisr"
-sed "s|/tmp/|$t/|g;s|/etc/|$t/|g;s|/var/run/|$t/|g" scripts/jisr-identity > "$t/identity"
+sed "s|/tmp/|$t/|g;s|/etc/|$t/|g;s|/var/run/|$t/|g;s|/usr/share/jisr/|$t/|" scripts/jisr-identity > "$t/identity"
+sed "s|/tmp/|$t/|g" scripts/pending.sh > "$t/pending.sh"
 echo initial > "$t/config/jisr"
 echo fixture > "$t/jisr/alternate.pem"
 echo fixture > "$t/jisr/alternate.key"
@@ -55,7 +56,7 @@ sh "$t/identity" renew-ready
 test ! -e "$t/jisr/alternate.ready"
 if sh "$t/identity" renew-ready; then exit 1; fi
 # First activation follows the same rules as renewal.
-sed "s|/tmp/|$t/|g;s|/etc/|$t/|g" scripts/jisr-provision > "$t/provision"
+sed "s|/tmp/|$t/|g;s|/etc/|$t/|g;s|/usr/share/jisr/|$t/|" scripts/jisr-provision > "$t/provision"
 printf '#!/bin/sh\nexit 1\n' > "$t/pidof"
 chmod +x "$t/pidof"
 echo fixture > "$t/jisr/ap.pem"

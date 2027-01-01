@@ -13,17 +13,12 @@ case "$1" in
 	renew|renew-ready) ;;
 	*) exit 2 ;;
 esac
-dir=/tmp/jisr-pending
-# Hold the lock while working. A directory without an ID belongs to a helper
-# that was killed before it had anything pending.
-exec 8> /tmp/jisr.lock
-flock -n 8
-test -e "$dir/id" || rm -rf "$dir"
-mkdir "$dir"
+. /usr/share/jisr/pending.sh
+reserve
 trap 'rm -rf "$dir"' EXIT
 trap 'exit 1' INT TERM HUP
 test "$(get enabled)" = 1
-test -z "$(uci changes jisr)"
+unstaged jisr
 case "$(get cert)" in
 	/etc/jisr/ap.pem) next=/etc/jisr/alternate ;;
 	/etc/jisr/alternate.pem) next=/etc/jisr/ap ;;

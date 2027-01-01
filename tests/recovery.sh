@@ -5,7 +5,8 @@ cd "$(dirname "$0")/.."
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 export t PATH="$t:$PATH"
-sed "s|/tmp/|$t/|g;s|/etc/|$t/|g;s|/sys/class/net/eth0/|$t/|g;s|/proc/uptime|$t/uptime|g;s/sleep 2/:/" \
+sed "s|/tmp/|$t/|g" scripts/pending.sh > "$t/pending.sh"
+sed "s|/tmp/|$t/|g;s|/etc/|$t/|g;s|/usr/share/jisr/|$t/|;s|/sys/class/net/eth0/|$t/|g;s|/proc/uptime|$t/uptime|g;s/sleep 2/:/" \
 	scripts/jisr-recovery > "$t/recover"
 cat > "$t/uci" <<'EOF'
 #!/bin/sh

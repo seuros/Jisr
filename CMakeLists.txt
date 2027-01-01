@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(Jisr VERSION 0.53.0 LANGUAGES C)
+project(Jisr VERSION 0.54.0 LANGUAGES C)
 
 add_executable(jisrd src/main.c src/discovery.c src/hardware.c src/metrics.c src/netlink.c src/jsr1.c src/vendor.c)
 option(JISR_DTLS "Enable certificate-authenticated CAPWAP Join" ON)
@@ -14,7 +14,8 @@ target_compile_definitions(jisrd PRIVATE JISR_VERSION="${PROJECT_VERSION}")
 install(TARGETS jisrd RUNTIME DESTINATION sbin)
 install(PROGRAMS scripts/jisr-led scripts/jisr-manage scripts/jisr-upgrade
   scripts/jisr-provision scripts/jisr-health scripts/jisr-report scripts/jisr-identity
-  scripts/jisr-recovery scripts/jisr-mobility DESTINATION sbin)
+  scripts/jisr-recovery scripts/jisr-mobility scripts/jisr-nl80211 DESTINATION sbin)
+install(FILES scripts/pending.sh DESTINATION share/jisr)
 
 include(CTest)
 if(BUILD_TESTING)
@@ -44,6 +45,7 @@ if(BUILD_TESTING)
   add_test(NAME jsr1 COMMAND jsr1_test)
   set_tests_properties(jsr1 PROPERTIES WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}/tests")
   add_test(NAME management COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/management.sh)
+  add_test(NAME nl80211 COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/nl80211.sh)
   add_test(NAME reports COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/reports.sh)
   add_test(NAME identity COMMAND sh ${CMAKE_CURRENT_SOURCE_DIR}/tests/identity.sh)
   add_executable(metrics_test tests/metrics.c src/metrics.c src/netlink.c)

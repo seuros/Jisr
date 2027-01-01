@@ -3,6 +3,8 @@
 # Exchange only hostapd-generated reports for explicitly managed primary BSSes.
 set -eu
 umask 077
+. /usr/share/jisr/pending.sh
+retry_s=120 # between suggestions on one radio
 action=$1
 radio=$2
 case "$radio" in radio0|radio1) ;; *) exit 2 ;; esac
@@ -10,8 +12,8 @@ section=default_$radio
 get() { uci get "wireless.$section.$1"; }
 test "$(get device)" = "$radio"
 test "$(get mode)" = ap
-test ! -d /tmp/jisr-pending
-test -z "$(uci changes wireless)"
+test ! -d "$dir"
+unstaged wireless
 dev=$(wifi status "$radio" | jsonfilter -e "@.$radio.interfaces[@.section='$section'].ifname")
 case "$dev" in ''|*[!A-Za-z0-9_.-]*) exit 2 ;; esac
 obj=hostapd.$dev
@@ -69,7 +71,7 @@ case "$action" in
 		stamp=/tmp/jisr-steer-$radio
 		mkdir "$stamp.lock"
 		trap 'rmdir "$stamp.lock"' EXIT
-		if test -f "$stamp"; then test "$((now - $(cat "$stamp")))" -ge 120; fi
+		if test -f "$stamp"; then test "$((now - $(cat "$stamp")))" -ge "$retry_s"; fi
 		echo "$now" > "$stamp"
 		ubus call "$obj" bss_transition_request \
 			"{\"addr\":\"$5\",\"neighbors\":[\"$target\"],\"validity_period\":30,\"disassociation_imminent\":false}" ;;

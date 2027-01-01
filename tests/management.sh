@@ -5,8 +5,8 @@ cd "$(dirname "$0")/.."
 t=$(mktemp -d)
 trap 'rm -rf "$t"' EXIT
 export t PATH="$t:$PATH"
-for tool in jisr-manage jisr-upgrade jisr-recovery; do
-	sed -e "s|/tmp/|$t/|g;s|/etc/|$t/|g;s|/sys/class/net/|$t/|g;s/sleep 120/sleep 2/;s/tries=5/tries=2/;s/^\t\t\tsleep 1$/\t\t\tsleep 0.2/;s/^sleep 1$/sleep 0.3/;s/sleep 3;/sleep 1;/" \
+for tool in jisr-manage jisr-upgrade jisr-recovery pending.sh; do
+	sed -e "s|/tmp/|$t/|g;s|/etc/|$t/|g;s|/sys/class/net/|$t/|g;s|/usr/share/jisr/|$t/|;s/rollback_s=120/rollback_s=2/;s/tries=5/tries=2/;s/^\t\t\tsleep 1$/\t\t\tsleep 0.2/;s/^sleep 1$/sleep 0.3/;s/sleep 3;/sleep 1;/" \
 		"scripts/$tool" > "$t/$tool"
 done
 mkdir "$t/config" "$t/sysinfo" "$t/jisr"
@@ -14,7 +14,7 @@ touch "$t/config/wireless"
 cat > "$t/uci" <<'EOF'
 #!/bin/sh
 case "$1" in
-	changes) ;;
+	changes) test ! -e "$t/no-uci" ;;
 	show) for net in rescue jisr_guest1 default_radio0; do echo "wireless.$net.ssid='x'"; done ;;
 	-q) shift; exec uci "$@" ;;
 	get) case "$2" in wireless.rescue.ssid) echo Rescue;; wireless.jisr_guest1.ssid) echo Cafe;;
@@ -34,6 +34,13 @@ printf '#!/bin/sh\necho "upgrade $1" >> "$t/events"\n' > "$t/sysupgrade"
 # procd runs the rollback watchdog, outside the caller's process group.
 cat > "$t/ubus" <<'EOS'
 #!/bin/sh
+case "$*" in
+	'call hostapd.ap get_clients')
+		test ! -e "$t/no-hostapd" || exit 4
+		if test -e "$t/garbled"; then echo '{"clients":false}'; exit; fi
+		if test -e "$t/busy"; then echo '{"clients":{"x":{"authorized":true}}}'; else echo '{"clients":{}}'; fi
+		exit ;;
+esac
 test "$1" = call && test "$2" = service || exit 2
 echo "ubus $3" >> "$t/events"
 case "$3" in
@@ -82,23 +89,21 @@ case "$4" in
 	*.up) echo true ;;
 	*.pending) if test -e "$t/reloading"; then echo true; else echo false; fi ;;
 	*.section) echo default_radio1 ;;
+	'@.clients') sed 's/^{"clients":\(.*\)}$/\1/;s/^{}$/{ }/' "$2" ;;
 esac
 EOF
-cat > "$t/iw" <<'EOF'
+cat > "$t/jisr-nl80211" <<'EOF'
 #!/bin/sh
 case "$*" in
-	'dev ap info')
-		printf 'wiphy %s\ntype AP\n' "${PHY:-0}"
-		cat "$t/tuned"
-		if test -f "$t/reading"; then cat "$t/reading"; fi ;;
-	'dev ap station dump') test ! -e "$t/busy" || echo Station ;;
-	'phy phy0 info') echo '* 2437.0 MHz [6] (15.0 dBm)'; echo '* 2412.0 MHz [1] (20.0 dBm)' ;;
+	'ap ap') echo "${PHY:-0} $(cat "$t/tuned") $(cat "$t/reading" 2>/dev/null || echo unknown)" ;;
+	'channels 0') cat "$t/limits" ;;
 	*) exit 1 ;;
 esac
 EOF
-chmod +x "$t/iw" "$t/jsonfilter"
-tuned() { echo "channel $1 ($2 MHz), width: $3 MHz, center1: $2 MHz" > "$t/tuned"; }
-tuned 1 2412 20
+printf '6 15\n1 20\n' > "$t/limits"
+chmod +x "$t/jisr-nl80211" "$t/jsonfilter"
+tuned() { echo "$1 $2" > "$t/tuned"; } # channel, width
+tuned 1 20
 rev=$(jisr-manage check c1 revision jrc2:0:2:6:0:15)
 reject jisr-manage check c1 revision jrc2:0:2:6:0:16
 touch "$t/ambiguous"
@@ -107,6 +112,25 @@ rm "$t/ambiguous"
 touch "$t/busy"
 reject jisr-manage apply c1 "$rev" jrc2:0:2:6:0:15
 rm "$t/busy"
+# No answer from hostapd is not the same as no clients.
+touch "$t/no-hostapd"
+reject jisr-manage apply c1 "$rev" jrc2:0:2:6:0:15
+rm "$t/no-hostapd"
+touch "$t/garbled"
+reject jisr-manage apply c1 "$rev" jrc2:0:2:6:0:15
+rm "$t/garbled"
+# Staged changes that cannot be read are not the same as none.
+touch "$t/no-uci"
+reject jisr-manage check c1 revision jrc2:0:2:6:0:15
+reject jisr-recovery snapshot "$(jisr-recovery revision)"
+rm "$t/no-uci"
+# An apply that publishes after the watchdog expired is still reverted.
+mkdir "$t/jisr-pending"
+sh -c 'exec 8> "$t/jisr.lock"; flock 8; sleep 3; echo c0 > "$t/jisr-pending/id"' &
+reloads=$(grep -c reload "$t/events" || :)
+jisr-manage watch c0
+test ! -e "$t/jisr-pending"
+test "$(grep -c reload "$t/events")" = "$((reloads + 1))"
 jisr-manage apply c1 "$rev" jrc2:0:2:6:0:15
 grep -Fxq wireless.radio1.channel=6 "$t/.uci/wireless"
 grep -Fxq wireless.radio1.txpower=15 "$t/.uci/wireless"
@@ -122,37 +146,36 @@ for bad in 0:2:6:20:0 0:2:0:0:0 0:2:6:15; do
 done
 jisr-manage apply c2 "$rev" jrc2:0:2:0:0:10
 reject jisr-manage confirm c2
-echo 'txpower 10.00 dBm' > "$t/reading"
+echo 10.00 > "$t/reading"
 reject env PHY=1 jisr-manage confirm c2
-echo 'txpower 13.00 dBm' > "$t/reading"
+echo 13.00 > "$t/reading"
 reject jisr-manage confirm c2
 sleep 2
 test ! -e "$t/.uci/wireless"
 test ! -e "$t/jisr-pending"
 ! grep -qx commit "$t/events" || exit 1
 jisr-manage apply c3 "$rev" jrc2:0:2:6:0:15
-echo 'txpower 15.00 dBm' > "$t/reading"
+echo 15.00 > "$t/reading"
 reject jisr-manage confirm c3
-tuned 6 2437 40
+tuned 6 40
 reject jisr-manage confirm c3
-tuned 6 2437 20
+tuned 6 20
 touch "$t/reloading"
 reject jisr-manage confirm c3
 rm "$t/reloading"
 jisr-manage confirm c3
-tuned 1 2412 20
+tuned 1 20
 jisr-manage apply c4 "$rev" jrc2:0:2:6:0:0
 reject jisr-manage confirm c4
-tuned 6 2437 20
+tuned 6 20
 rm "$t/reading"
 jisr-manage confirm c4
 test "$(grep -cx commit "$t/events")" = 2
 cp "$t/uci" "$t/uci.2g"
 # The same path on 5 GHz: widen without moving, then verify the live width.
 sed -i 's/echo 2g;;/echo 5g;;/;s/channel) echo 1;;/channel) echo 36;;/;s/echo HT20/echo VHT40/' "$t/uci"
-sed -i "s/^\t'phy phy0 info.*/\t'phy phy0 info') cat \"\$t\/limits\" ;;/" "$t/iw"
-limits() { for n in "$@"; do echo "* 5180.0 MHz [$n] (23.0 dBm)"; done > "$t/limits"; }
-tuned 36 5180 40
+limits() { for n in "$@"; do echo "$n 23"; done > "$t/limits"; }
+tuned 36 40
 limits 36 40 44 48
 for bad in 36:160:0 36:30:0 0:0:0 36:80x:0; do reject jisr-manage check d1 revision "jrc2:0:5:$bad"; done
 limits 36 40 44
@@ -165,7 +188,7 @@ jisr-manage apply d1 "$rev" jrc2:0:5:0:80:0
 grep -Fxq wireless.radio1.htmode=VHT80 "$t/.uci/wireless"
 ! grep -q channel "$t/.uci/wireless" || exit 1
 reject jisr-manage confirm d1
-tuned 36 5180 80
+tuned 36 80
 jisr-manage confirm d1
 mv "$t/uci.2g" "$t/uci"
 reject jisr-manage check abc radio0.channel=36
