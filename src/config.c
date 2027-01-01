@@ -15,12 +15,12 @@ int config_offer(const unsigned char *p, size_t n)
 		if (id == ID_JSC1) {
 			if (seen || len != 10 || memcmp(p+i+10, "JSC1", 4)) return 0;
 			seen = 1;
-		} else if (id == ID_JRC1) {
-			radio = !radio && len == 10 && !memcmp(p+i+10, "JRC1", 4) ? 1 : -1;
+		} else if (id == ID_JRC2) {
+			radio = !radio && len == 10 && !memcmp(p+i+10, "JRC2", 4) ? 1 : -1;
 		}
 		i += 4+len;
 	}
-	return seen ? JSC1 | (radio == 1 ? JRC1 : 0) : 0;
+	return seen ? JSC1 | (radio == 1 ? JRC2 : 0) : 0;
 }
 
 static unsigned transition(struct transaction *t, uint32_t id, unsigned op,
@@ -62,12 +62,14 @@ int config_request(struct transaction *t, unsigned char *p, size_t n, int64_t no
 	unsigned op = p[34];
 	struct target target = {0};
 	int valid;
-	if (kind == ID_JRC1 && n == 39 && (t->capabilities & JRC1) && !memcmp(p+26,"JRC1",4)) {
+	if (kind == ID_JRC2 && n == 40 && (t->capabilities & JRC2) && !memcmp(p+26,"JRC2",4)) {
 		target.phy = p[35];
 		target.band = p[36];
 		unsigned ch = target.channel = p[37];
-		target.power = p[38];
-		valid = target.phy <= 1 && target.power <= 20 && (ch || target.power) &&
+		unsigned w = target.width = p[38];
+		target.power = p[39];
+		valid = target.phy <= 1 && target.power <= 20 && (ch || w || target.power) &&
+		        (!w || (target.band == 5 && (w == 20 || w == 40 || w == 80))) &&
 		        ((target.band == 2 && (!ch || ch == 1 || ch == 6 || ch == 11)) ||
 		         (target.band == 5 && (!ch || ch == 36 || ch == 44)));
 	} else if (kind == ID_JSC1 && !memcmp(p+26,"JSC1",4)) {

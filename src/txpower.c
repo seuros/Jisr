@@ -1,49 +1,55 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "txpower.h"
+#include "hardware.h"
 #include <string.h>
 
-/* RFC 5416 §§5.9, 6.18. Single-element subset; no partial batch applies.
- * Caller owns authenticated Run state, serialization and retransmit cache. */
-size_t power_update(uint8_t *p, size_t n, const struct power_binding *b,
-                    int (*service_up)(void))
+enum { REJECTED = 12, NO_SERVICE = 13 };
+
+/* Four steps of at most nine seconds: an answer must leave the controller's
+ * 60-second session enough time for the next 15-second Echo. */
+enum { STEP_SECONDS = 9 };
+
+/* Same results as manage(). Nothing is rejected unless it was rolled back. */
+static int set_power(struct transaction *t)
 {
-	if (!p || !service_up || n != 24 ||
+	if (manage(t, CHECK)) return 1;
+	int err = manage(t, APPLY);
+	if (err) return err;
+	if (!manage(t, CONFIRM)) return 0;
+	return manage(t, CANCEL) ? -1 : 1;
+}
+
+/* RFC 5416 5.9, 6.18: one element per request, so nothing applies partially. */
+size_t power_request(struct power *s, const struct transaction *pending,
+                     uint8_t *p, size_t n, int64_t now)
+{
+	if (n != POWER_PACKET ||
 	    memcmp(p, (uint8_t[12]){[1]=16, [11]=7}, 12) ||
 	    memcmp(p+13, (uint8_t[]){0,11,0,4,17,0,4}, 7) ||
 	    !p[20] || p[20] > 31) return 0;
-
-	/* Ignore reserved octet. Only exact whole-dBm settings in 1..20. */
-	unsigned mw = 256u*p[22] + p[23];
-	unsigned dbm = mw == 10 ? 10 : mw == 100 ? 20 : 0;
-	unsigned result = 12;
-	if (b && b->radio == p[20] && b->phy <= 1 && (b->band == 2 || b->band == 5)
-	    && dbm && b->approved_dbm == dbm) {
-		struct transaction t = {.target = {.phy=b->phy, .band=b->band, .power=dbm}};
-		if (!manage(&t, CHECK) && !manage(&t, APPLY)) {
-			/* CONFIRM verifies driver power before UCI commit. The
-			 * watchdog remains armed if explicit cancellation fails. */
-			if (service_up() && !manage(&t, CONFIRM)) result = 0;
-			else manage(&t, CANCEL);
-		}
-	}
-	if (result && !service_up()) result = 13;
-	p[11] = 8;
-	memcpy(p+16, (uint8_t[]){0,33,0,4,0,0,0,result}, 8);
-	return 24;
-}
-
-size_t power_trial_request(struct power_trial *t, uint8_t *p, size_t n,
-                           int legacy_busy, int (*service_up)(void))
-{
-	if (!t || !p || n != sizeof t->request || !t->binding.radio) return 0;
-	if (t->answered) {
-		if (memcmp(t->request, p, n)) return 0;
-		memcpy(p, t->response, n);
+	if (s->answered && !memcmp(s->request, p, n)) {
+		memcpy(p, s->response, n);
 		return n;
 	}
-	memcpy(t->request, p, n);
-	if (!power_update(p, n, legacy_busy ? NULL : &t->binding, service_up)) return 0;
-	memcpy(t->response, p, n);
-	t->answered = 1;
+	memcpy(s->request, p, n);
+
+	/* Join announced PHY i as Radio ID i+1. Ignore the reserved octet and
+	 * take only exact whole-dBm settings in 1..20. */
+	unsigned phy = p[20] - 1, mw = 256u*p[22] + p[23];
+	unsigned dbm = mw == 10 ? 10 : mw == 100 ? 20 : 0;
+	unsigned band = phy > 1 ? 0 : hw.radio[phy] == 13 ? 2 : hw.radio[phy] == 10 ? 5 : 0;
+	int busy = pending->phase == APPLY && now < pending->expires;
+	unsigned result = REJECTED;
+	if (s->allowed && (pending->capabilities & JRC2) && !busy && band && dbm) {
+		struct transaction t = {.limit = STEP_SECONDS,
+			.target = {.phy=phy, .band=band, .power=dbm}};
+		int err = set_power(&t);
+		if (err < 0) return 0; /* unknown: never claim either outcome */
+		result = !err ? 0 : radio_up(phy) ? REJECTED : NO_SERVICE;
+	}
+	p[11] = 8;
+	memcpy(p+16, (uint8_t[]){0,33,0,4,0,0,0,result}, 8);
+	memcpy(s->response, p, n);
+	s->answered = 1;
 	return n;
 }

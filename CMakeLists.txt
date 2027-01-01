@@ -1,11 +1,11 @@
 cmake_minimum_required(VERSION 3.16)
-project(Jisr VERSION 0.51.0 LANGUAGES C)
+project(Jisr VERSION 0.52.0 LANGUAGES C)
 
 add_executable(jisrd src/main.c src/discovery.c src/hardware.c src/metrics.c src/netlink.c src/jsr1.c src/vendor.c)
 option(JISR_DTLS "Enable certificate-authenticated CAPWAP Join" ON)
 if(JISR_DTLS)
   find_package(MbedTLS 3.6 CONFIG REQUIRED)
-  target_sources(jisrd PRIVATE src/join.c src/config.c src/manage.c src/clients.c)
+  target_sources(jisrd PRIVATE src/join.c src/config.c src/manage.c src/clients.c src/txpower.c)
   target_link_libraries(jisrd PRIVATE MbedTLS::mbedtls)
   target_compile_definitions(jisrd PRIVATE JISR_DTLS)
 endif()
@@ -24,7 +24,7 @@ if(BUILD_TESTING)
   if(JISR_DTLS)
     add_executable(station_lab EXCLUDE_FROM_ALL tests/station-lab.c src/main.c
       src/discovery.c src/hardware.c src/metrics.c src/jsr1.c src/join.c
-      src/config.c src/manage.c src/clients.c src/vendor.c)
+      src/config.c src/manage.c src/clients.c src/vendor.c src/txpower.c)
     target_compile_definitions(station_lab PRIVATE JISR_DTLS JISR_VERSION="${PROJECT_VERSION}")
     target_link_libraries(station_lab PRIVATE MbedTLS::mbedtls)
     target_link_options(station_lab PRIVATE -Wl,--wrap=progress_response)

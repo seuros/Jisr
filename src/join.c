@@ -2,6 +2,7 @@
 #include "discovery.h"
 #include "config.h"
 #include "clients.h"
+#include "txpower.h"
 #include <arpa/inet.h>
 #include <poll.h>
 #include <signal.h>
@@ -156,6 +157,8 @@ static int maintain(mbedtls_ssl_context *control, struct channel *ch,
 	unsigned interval = 15;
 	int err = -1, operational = 0;
 	struct transaction transaction = {0};
+	const char *standard = getenv("JISR_STANDARD_POWER");
+	struct power power = {.allowed = standard && !strcmp(standard, "1")};
 	struct clients clients = {0};
 	int watch = -1;
 	/* Configuration Status, Change State, then recurring Echo. */
@@ -176,6 +179,8 @@ static int maintain(mbedtls_ssl_context *control, struct channel *ch,
 			if (!transaction.capabilities || type != 13 || err < 16 || buf[11] != 7) break;
 			if (count >= 1) { err = -1; goto done; }
 			int reply = config_request(&transaction, buf, err, now_ms());
+			if (reply) power.answered = 0;
+			else reply = power_request(&power, &transaction, buf, err, now_ms());
 			if (!reply) { err = -1; goto done; }
 			ch->deadline = now_ms() + 3000;
 			err = mbedtls_ssl_write(control, buf, reply);

@@ -138,7 +138,7 @@ size_t progress_request(unsigned char *buf, unsigned type, unsigned char seq,
 			p = element(p, 32, (unsigned char[]){i, 1, 0}, 3);
 		if (ac->config & JSC1) {
 			p = private(p, ID_JSC1, "JSC1", 4);
-			if (ac->config & JRC1) p = private(p, ID_JRC1, "JRC1", 4);
+			if (ac->config & JRC2) p = private(p, ID_JRC2, "JRC2", 4);
 		}
 		if (ac->metrics == JSR_DRIVER) p = private(p, ID_JRT1, "JRT1", 4);
 		if (ac->clients) p = private(p, ID_JST1, "JST1", 4);

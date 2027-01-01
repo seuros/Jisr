@@ -11,18 +11,22 @@ int manage(struct transaction *t, unsigned op)
 	return fail_confirm && op == 3;
 }
 static struct transaction t = {.capabilities = JSC1};
-static int radio(unsigned id, unsigned op, unsigned phy, unsigned band, unsigned ch, unsigned power)
+static int tune(unsigned id, unsigned op, unsigned phy, unsigned band, unsigned ch, unsigned width, unsigned power)
 {
-	unsigned char p[] = {0,16,[11]=7,42,0,26,0,0,37,0,19,0,1,10,221,0,4,'J','R','C','1',
-		0,0,0,id,op,phy,band,ch,power, [CONFIG_REPLY-1]=0};
+	unsigned char p[] = {0,16,[11]=7,42,0,27,0,0,37,0,20,0,1,10,221,0,8,'J','R','C','2',
+		0,0,0,id,op,phy,band,ch,width,power, [CONFIG_REPLY-1]=0};
 	unsigned char response[] = {0,16,[11]=8,42,0,32,0,0,33,0,4,0,0,0,0,
-		0,37,0,17,0,1,10,221,0,4,'J','R','C','1',
+		0,37,0,17,0,1,10,221,0,8,'J','R','C','2',
 		0,0,0,id,op,phy,0};
-	int n = config_request(&t,p,39,100);
+	int n = config_request(&t,p,40,100);
 	if (!n) return -1;
 	response[23] = p[44] ? 12 : 0;
 	CHECK(n==CONFIG_REPLY && sizeof response==CONFIG_REPLY && !memcmp(p,response,44));
 	return p[44];
+}
+static int radio(unsigned id, unsigned op, unsigned phy, unsigned band, unsigned ch, unsigned power)
+{
+	return tune(id,op,phy,band,ch,0,power);
 }
 static int send_op(unsigned id, unsigned op, unsigned now)
 {
@@ -46,7 +50,7 @@ int main(void)
 	t = (struct transaction){.capabilities=JSC1};
 	CHECK(radio(1,1,0,2,6,15)==-1);
 	unsigned char both[58]={0,16,[16]=0,37,0,10,0,1,10,221,0,3,'J','S','C','1',
-		0,37,0,10,0,1,10,221,0,4,'J','R','C','1'};
+		0,37,0,10,0,1,10,221,0,8,'J','R','C','2'};
 	memcpy(both+44,both+30,14);
 	CHECK(config_offer(both,58)==JSC1);
 	both[41]='X';
@@ -62,7 +66,9 @@ int main(void)
 	CHECK(radio(2,1,2,5,36,0)==1 && radio(2,1,1,5,6,0)==1 && radio(2,1,0,2,36,0)==1);
 	CHECK(radio(2,1,1,5,0,0)==1 && radio(2,1,1,5,0,21)==1 && radio(2,1,1,3,0,1)==1);
 	CHECK(!radio(2,1,1,5,0,12) && !radio(3,1,1,5,44,0));
-	CHECK(!radio(4,1,1,5,0,10) && !radio(4,2,1,5,0,10));
+	CHECK(tune(4,1,0,2,0,20,0)==1 && tune(4,1,1,5,0,30,0)==1 && tune(4,1,1,5,0,160,0)==1);
+	CHECK(!tune(4,1,1,5,0,80,0) && tune(4,2,1,5,0,40,0)==2 && !tune(4,2,1,5,0,80,0) && !tune(4,4,1,5,0,80,0));
+	CHECK(!radio(5,1,1,5,0,10) && !radio(5,2,1,5,0,10));
 	fail_confirm=1;
-	CHECK(radio(4,3,1,5,0,10)==4);
+	CHECK(radio(5,3,1,5,0,10)==4);
 }

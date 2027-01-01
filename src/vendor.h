@@ -6,7 +6,7 @@
 /* IANA Private Enterprise Number and its element IDs. IDs are never reused;
  * the registry is docs/identifiers.md in Manara. */
 enum { VENDOR = 37, JISR_PEN = 68317 };
-enum { ID_JSR1 = 1, ID_JSC1 = 3, ID_JRC1 = 4, ID_JRT1 = 5, ID_JST1 = 6 };
+enum { ID_JSR1 = 1, ID_JSC1 = 3, ID_JRT1 = 5, ID_JST1 = 6, ID_JRC2 = 8 };
 
 /* Our element ID, or zero for any other element or vendor. Data is at value+6. */
 unsigned vendor_id(unsigned type, const uint8_t *value, size_t size);

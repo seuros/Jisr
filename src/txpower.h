@@ -2,17 +2,14 @@
 #pragma once
 #include "config.h"
 
-/* Offline only. One approved binding from the current session, not a PHY guess. */
-struct power_binding {
-	uint8_t radio, phy, band, approved_dbm;
+enum { POWER_PACKET = 24 };
+/* Session state. Zero on rejoin; "allowed" is the AP owner's opt-in. Clear
+ * "answered" when another request intervenes, as its sequence can come round. */
+struct power {
+	int allowed, answered;
+	uint8_t request[POWER_PACKET], response[POWER_PACKET];
 };
-/* Zero on rejoin. Arm once per approved operation, never per retry. */
-struct power_trial {
-	struct power_binding binding;
-	uint8_t request[24], response[24];
-	int answered;
-};
-size_t power_trial_request(struct power_trial *trial, uint8_t *packet, size_t n,
-                           int legacy_busy, int (*service_up)(void));
-size_t power_update(uint8_t *packet, size_t n, const struct power_binding *binding,
-                    int (*service_up)(void));
+/* One standard Tx Power update, in-place response. Zero if it is not one,
+ * or if its outcome is unknown: the caller must end the session. */
+size_t power_request(struct power *s, const struct transaction *pending,
+                     uint8_t *packet, size_t n, int64_t now);
