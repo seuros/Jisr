@@ -3,7 +3,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-enum { JSC1 = 1, JRC1 = 2 };
+enum { JSC1 = 1, JRC1 = 2, CONFIG_REPLY = 45 };
 enum { CHECK=1, APPLY, CONFIRM, CANCEL, EXPIRED, FAILED };
 struct target {
 	unsigned char mask, phy, band, channel, power;

@@ -15,41 +15,39 @@ void collect(struct radio radios[2])
 
 static void negotiate(void)
 {
-	unsigned char packet[268], saved[268];
+	enum { BASE = 250, DRIVER = 280 };
+	unsigned char packet[DRIVER], saved[DRIVER];
 	unsigned char resp[64] = {0,16,[11]=6,9,0,23,0,0,12,0,2,0,15,
-		255,1,0,4,'J','S','R','1',255,2,0,2,0,224};
+		0,37,0,10,0,1,10,221,0,1,'J','S','R','1'};
+	const unsigned char driver[] = {0,37,0,10,0,1,10,221,0,5,'J','R','T','1'};
 	unsigned interval;
 	struct ac_name ac = {0};
 	CHECK(progress_response(resp,36,5,9,&interval,&ac.metrics) && ac.metrics == JSR_FULL);
-	CHECK(progress_request(packet,13,9,&ac) == 244);
-	memcpy(saved,packet,244);
-	CHECK(progress_request(packet,13,9,&ac) == 244 && !memcmp(saved,packet,244) && calls == 1);
-	memcpy(resp+36,"\xff\x05\0\4JRT1",8);
-	resp[14]=31;
-	CHECK(progress_response(resp,44,5,9,&interval,&ac.metrics) && ac.metrics==JSR_DRIVER);
+	CHECK(progress_request(packet,13,9,&ac) == BASE);
+	memcpy(saved,packet,BASE);
+	CHECK(progress_request(packet,13,9,&ac) == BASE && !memcmp(saved,packet,BASE) && calls == 1);
+	memcpy(resp+36,driver,14);
+	resp[14]=37;
+	CHECK(progress_response(resp,50,5,9,&interval,&ac.metrics) && ac.metrics==JSR_DRIVER);
 	size_t n=progress_request(packet,11,10,&ac);
-	CHECK(!memcmp(packet+n-8,resp+36,8));
-	CHECK(progress_request(saved,13,11,&ac)==268);
-	CHECK(progress_request(packet,13,11,&ac)==268 && !memcmp(saved,packet,268) && calls==2);
-	memcpy(resp+44,resp+36,8);
-	resp[14]=39;
-	CHECK(progress_response(resp,52,5,9,&interval,&ac.metrics) && ac.metrics==JSR_FULL);
+	CHECK(!memcmp(packet+n-14,driver,14));
+	CHECK(progress_request(saved,13,11,&ac)==DRIVER);
+	CHECK(progress_request(packet,13,11,&ac)==DRIVER && !memcmp(saved,packet,DRIVER) && calls==2);
+	memcpy(resp+50,driver,14);
+	resp[14]=51;
+	CHECK(progress_response(resp,64,5,9,&interval,&ac.metrics) && ac.metrics==JSR_FULL);
 	progress_request(packet,5,12,&ac);
 	CHECK(!ac.metrics && !ac.sampler.size);
-	memcpy(resp+36,resp+30,6);
-	resp[14] = 29;
-	CHECK(progress_response(resp,42,5,9,&interval,&ac.metrics) && ac.metrics == JSR_SHORT);
-	resp[14] = 23;
-	resp[35] = 225;
-	CHECK(progress_response(resp,36,5,9,&interval,&ac.metrics) && ac.metrics == JSR_SHORT);
-	resp[35] = 224;
-	resp[26] = 'X';
-	CHECK(progress_response(resp,36,5,9,&interval,&ac.metrics) && !ac.metrics);
+	memcpy(resp+36,resp+22,14); /* duplicate base offer */
+	resp[14]=37;
+	CHECK(progress_response(resp,50,5,9,&interval,&ac.metrics) && !ac.metrics);
+	resp[14]=23;
+	for (unsigned i=26;i<36;i++) { /* PEN, element ID, magic */
+		resp[i]^=1;
+		CHECK(progress_response(resp,36,5,9,&interval,&ac.metrics) && !ac.metrics);
+		resp[i]^=1;
+	}
 	CHECK(progress_request(packet,13,10,&ac) == 16);
-	resp[26] = 'J';
-	resp[14] = 17;
-	CHECK(progress_response(resp,30,5,9,&interval,&ac.metrics) && ac.metrics == JSR_SHORT);
-	CHECK(progress_request(packet,13,11,&ac) == 40 && packet[14] == 27 && packet[19] == 20);
 }
 
 static void fixture(int idle)
@@ -91,15 +89,15 @@ static void fixture(int idle)
 		now.phy[1].assoc[0].counters[1]=16528;
 	}
 	struct ac_name ac = {.metrics=JSR_FULL};
-	unsigned char packet[268], *out=ac.sampler.cached;
+	unsigned char packet[280], *out=ac.sampler.cached;
 	jsr_encode(out,&now,&old);
 	ac.sampler.seq=42+idle;
 	ac.sampler.size=224;
-	CHECK(progress_request(packet,13,42+idle,&ac)==244);
+	CHECK(progress_request(packet,13,42+idle,&ac)==250);
 	FILE *file=fopen(idle?"jsr1-idle.hex":"jsr1-qanat.hex","r");
 	CHECK(file);
 	unsigned v;
-	for (unsigned i=0; i<244; i++) {
+	for (unsigned i=0; i<250; i++) {
 		CHECK(fscanf(file,"%2x",&v)==1);
 		if (packet[i]!=v) fprintf(stderr,"offset %u: got %02x expected %02x\n",i,packet[i],v);
 		CHECK(packet[i]==v);
@@ -120,10 +118,10 @@ static void fixture(int idle)
 			r[1].bss[0].power=idle?1500:0;
 			r[1].bss[0].has_power=r[1].bss[1].has_power=1;
 		} else ac.sampler.last=now;
-		CHECK(progress_request(packet,13,42+idle,&ac)==268);
+		CHECK(progress_request(packet,13,42+idle,&ac)==280);
 		file=fopen(trial?"jrt1-unknown.hex":idle?"jrt1-idle.hex":"jrt1-qanat.hex","r");
 		CHECK(file);
-		for (unsigned i=0;i<268;i++) CHECK(fscanf(file,"%2x",&v)==1 && packet[i]==v);
+		for (unsigned i=0;i<280;i++) CHECK(fscanf(file,"%2x",&v)==1 && packet[i]==v);
 		CHECK(fscanf(file,"%2x",&v)==EOF);
 		fclose(file);
 	}

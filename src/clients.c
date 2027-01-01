@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "clients.h"
+#include "vendor.h"
 #include <string.h>
 
 /* Called only after validating the authenticated Configuration Status Response. */
@@ -11,8 +12,8 @@ int clients_offer(const unsigned char *p, size_t n, const char *enabled)
 		if (n - i < 4) return 0;
 		unsigned len = p[i+2] * 256u + p[i+3];
 		if (len > n - i - 4) return 0;
-		if (p[i] == 0xff && p[i+1] == 6) {
-			if (found || len != 4 || memcmp(p+i+4, "JST1", 4)) return 0;
+		if (vendor_id(p[i] * 256u + p[i+1], p+i+4, len) == ID_JST1) {
+			if (found || len != 10 || memcmp(p+i+10, "JST1", 4)) return 0;
 			found = 1;
 		}
 		i += 4 + len;
@@ -21,16 +22,15 @@ int clients_offer(const unsigned char *p, size_t n, const char *enabled)
 }
 
 /* Only complete snapshots are authoritative. Absence implies disconnection. */
-size_t clients_frame(unsigned char out[1048], unsigned char seq,
+size_t clients_frame(unsigned char out[1054], unsigned char seq,
 		     struct clients *state, const struct radio phy[2])
 {
 	struct clients next = {.serial = state->serial};
-	memset(out, 0, 24);
+	memset(out, 0, 16);
 	out[1] = 16;
 	out[11] = 9;
 	out[12] = seq;
-	memcpy(out+16, "\xff\x06\0\0JST1", 8);
-	size_t n = 24;
+	size_t n = 16 + vendor_element(out+16, 14, JISR_PEN, ID_JST1, (const uint8_t *)"JST1", 4);
 	for (unsigned i = 0; i < 2; i++) {
 		const struct radio *r = &phy[i];
 		if (r->health != UP || r->tracked != r->clients || r->tracked > 64) return 0;

@@ -2,7 +2,7 @@
 #pragma once
 #include "metrics.h"
 
-enum { JSR_SHORT = 20, JSR_FULL = 224, JSR_DRIVER = 248 };
+enum { JSR_FULL = 224, JSR_DRIVER = 248 };
 struct snapshot {
 	struct radio phy[2];
 	uint64_t ms;

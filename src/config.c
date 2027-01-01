@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: BSD-3-Clause
 #include "config.h"
+#include "vendor.h"
 #include <string.h>
 
 /* Called only after the normal Configuration Status response parser succeeds. */
@@ -10,11 +11,12 @@ int config_offer(const unsigned char *p, size_t n)
 		if (n-i < 4) return 0;
 		unsigned len = 256u*p[i+2] + p[i+3];
 		if (len > n-i-4) return 0;
-		if (p[i] == 255 && p[i+1] == 3) {
-			if (seen || len != 4 || memcmp(p+i+4, "JSC1", 4)) return 0;
+		unsigned id = vendor_id(256u*p[i] + p[i+1], p+i+4, len);
+		if (id == ID_JSC1) {
+			if (seen || len != 10 || memcmp(p+i+10, "JSC1", 4)) return 0;
 			seen = 1;
-		} else if (p[i] == 255 && p[i+1] == 4) {
-			radio = !radio && len == 4 && !memcmp(p+i+4, "JRC1", 4) ? 1 : -1;
+		} else if (id == ID_JRC1) {
+			radio = !radio && len == 10 && !memcmp(p+i+10, "JRC1", 4) ? 1 : -1;
 		}
 		i += 4+len;
 	}
@@ -48,36 +50,42 @@ static unsigned transition(struct transaction *t, uint32_t id, unsigned op,
 	return 0;
 }
 
-/* One bounded Configuration Update Request, in-place response. */
+/* One bounded Configuration Update Request, in-place response. The buffer
+ * must hold CONFIG_REPLY bytes. */
 int config_request(struct transaction *t, unsigned char *p, size_t n, int64_t now)
 {
-	if (n < 32 || n > 63 || memcmp(p, (unsigned char[12]){0,16,[11]=7}, 12) ||
-	    p[13] || p[14] != n-13 || p[15] || p[16] != 255 ||
-	    p[18] || p[19] != n-20 || !(t->capabilities & JSC1)) return 0;
-	uint32_t id = (uint32_t)p[24]<<24 | (uint32_t)p[25]<<16 | p[26]<<8 | p[27];
-	unsigned op = p[28];
+	if (n < 38 || n > 69 || memcmp(p, (unsigned char[12]){0,16,[11]=7}, 12) ||
+	    p[13] || p[14] != n-13 || p[15] || p[18] || p[19] != n-20 ||
+	    !(t->capabilities & JSC1)) return 0;
+	unsigned kind = vendor_id(256u*p[16] + p[17], p+20, n-20);
+	uint32_t id = (uint32_t)p[30]<<24 | (uint32_t)p[31]<<16 | p[32]<<8 | p[33];
+	unsigned op = p[34];
 	struct target target = {0};
 	int valid;
-	if (p[17] == 4 && n == 33 && (t->capabilities & JRC1) && !memcmp(p+20,"JRC1",4)) {
-		target.phy = p[29];
-		target.band = p[30];
-		unsigned ch = target.channel = p[31];
-		target.power = p[32];
+	if (kind == ID_JRC1 && n == 39 && (t->capabilities & JRC1) && !memcmp(p+26,"JRC1",4)) {
+		target.phy = p[35];
+		target.band = p[36];
+		unsigned ch = target.channel = p[37];
+		target.power = p[38];
 		valid = target.phy <= 1 && target.power <= 20 && (ch || target.power) &&
 		        ((target.band == 2 && (!ch || ch == 1 || ch == 6 || ch == 11)) ||
 		         (target.band == 5 && (!ch || ch == 36 || ch == 44)));
-	} else if (p[17] == 3 && !memcmp(p+20,"JSC1",4)) {
-		target.mask = p[29];
-		size_t len = n-31;
-		memcpy(target.ssid, p+31, len);
-		valid = p[30] == len && target.mask && target.mask <= 3 &&
+	} else if (kind == ID_JSC1 && !memcmp(p+26,"JSC1",4)) {
+		target.mask = p[35];
+		size_t len = n-37;
+		memcpy(target.ssid, p+37, len);
+		valid = p[36] == len && target.mask && target.mask <= 3 &&
 		        target.ssid[0] != ' ' && target.ssid[len-1] != ' ' &&
 		        strspn(target.ssid,"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789 ._-") == len;
 	} else return 0;
 	unsigned status = valid && op && op <= CANCEL ? transition(t, id, op, &target, now) : 1;
+	unsigned char ack[11];
+	memcpy(ack, p+26, 10); /* magic, transaction, step and target */
+	ack[10] = status;
 	p[11] = 8;
-	p[14] = 18;
-	p[19] = 11;
-	p[30] = status;
-	return 31;
+	p[14] = CONFIG_REPLY - 13;
+	/* RFC 5415 8.5 requires a Result Code: 12 is failure, service retained. */
+	memcpy(p+16, (unsigned char[8]){0,33,0,4,0,0,0,status ? 12 : 0}, 8);
+	vendor_element(p+24, CONFIG_REPLY - 24, JISR_PEN, kind, ack, sizeof ack);
+	return CONFIG_REPLY;
 }

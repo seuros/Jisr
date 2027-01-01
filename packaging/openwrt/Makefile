@@ -2,7 +2,7 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=jisr
-PKG_VERSION:=0.50.0
+PKG_VERSION:=0.51.0
 PKG_RELEASE:=1
 PKG_LICENSE:=BSD-3-Clause
 JISR_ROOT:=$(realpath $(CURDIR)/../..)

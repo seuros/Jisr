@@ -16,3 +16,13 @@ size_t vendor_element(uint8_t *out, size_t capacity, uint32_t pen, uint16_t id,
 	memcpy(out + sizeof header, data, size);
 	return sizeof header + size;
 }
+
+unsigned vendor_id(unsigned type, const uint8_t *value, size_t size)
+{
+	static const uint8_t pen[] = {
+		(uint8_t)(JISR_PEN >> 24), (uint8_t)(JISR_PEN >> 16),
+		(uint8_t)(JISR_PEN >> 8), (uint8_t)JISR_PEN
+	};
+	if (type != VENDOR || size < 7 || memcmp(value, pen, sizeof pen)) return 0;
+	return value[4] * 256u + value[5];
+}

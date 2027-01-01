@@ -13,5 +13,5 @@ struct clients {
 	uint32_t serial;
 };
 int clients_offer(const unsigned char *buf, size_t n, const char *enabled);
-size_t clients_frame(unsigned char out[1048], unsigned char seq,
+size_t clients_frame(unsigned char out[1054], unsigned char seq,
 		     struct clients *state, const struct radio phy[2]);

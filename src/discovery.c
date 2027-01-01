@@ -3,6 +3,7 @@
 #include "config.h"
 #include "hardware.h"
 #include "metrics.h"
+#include "vendor.h"
 #include <arpa/inet.h>
 #include <stdio.h>
 #include <string.h>
@@ -28,6 +29,11 @@ static unsigned char *element(unsigned char *p, unsigned type,
 	write16(p + 2, size);
 	memcpy(p + 4, value, size);
 	return p + 4 + size;
+}
+
+static unsigned char *private(unsigned char *p, unsigned id, const void *value, size_t size)
+{
+	return p + vendor_element(p, size + 10, JISR_PEN, id, value, size);
 }
 
 static unsigned char *version(unsigned char *p, unsigned type, const char *text)
@@ -131,27 +137,27 @@ size_t progress_request(unsigned char *buf, unsigned type, unsigned char seq,
 		for (unsigned char i = 1; i <= 2; i++)
 			p = element(p, 32, (unsigned char[]){i, 1, 0}, 3);
 		if (ac->config & JSC1) {
-			p = element(p, 0xff03, "JSC1", 4);
-			if (ac->config & JRC1) p = element(p, 0xff04, "JRC1", 4);
+			p = private(p, ID_JSC1, "JSC1", 4);
+			if (ac->config & JRC1) p = private(p, ID_JRC1, "JRC1", 4);
 		}
-		if (ac->metrics == JSR_DRIVER) p = element(p,0xff05,"JRT1",4);
-		if (ac->clients) p = element(p,0xff06,"JST1",4);
+		if (ac->metrics == JSR_DRIVER) p = private(p, ID_JRT1, "JRT1", 4);
+		if (ac->clients) p = private(p, ID_JST1, "JST1", 4);
 	} else if (type == 13 && ac->metrics) {
 		struct sampler *s = &ac->sampler;
 		if (!s->size || s->seq != seq) {
 			struct snapshot now = {0};
 			collect(now.phy);
-			if (ac->metrics >= JSR_FULL) sample_system(&now);
+			sample_system(&now);
 			jsr_encode(s->cached, &now, &s->last);
 			s->last = now;
-			s->size = ac->metrics >= JSR_FULL ? JSR_FULL : JSR_SHORT;
+			s->size = JSR_FULL;
 			s->seq = seq;
 		}
-		p = element(p, 0xff01, s->cached, s->size);
-		if (ac->metrics == JSR_DRIVER && s->size == JSR_FULL) {
+		p = private(p, ID_JSR1, s->cached, s->size);
+		if (ac->metrics == JSR_DRIVER) {
 			unsigned char value[20]="JRT1";
 			for (unsigned i=0;i<2;i++) driver_record(value+4+8*i,&s->last.phy[i],i);
-			p=element(p,0xff05,value,sizeof value);
+			p = private(p, ID_JRT1, value, sizeof value);
 		}
 	}
 	write16(buf + 13, p - buf - 13);
@@ -163,7 +169,7 @@ int progress_response(const unsigned char *p, size_t n, unsigned type, unsigned 
 {
 	if (!header(p, n, type + 1, seq))
 		return 0;
-	unsigned timers = 0, magic = 0, hints = 0, full = 0;
+	unsigned timers = 0, magic = 0;
 	unsigned bases=0, offers=0, driver=0;
 	const unsigned char *end = p + n;
 	for (p += 16; p < end;) {
@@ -171,16 +177,13 @@ int progress_response(const unsigned char *p, size_t n, unsigned type, unsigned 
 		unsigned tag = read16(p), len = read16(p + 2);
 		p += 4;
 		if (end - p < len) return 0;
-		if (type == 5 && tag == 0xff01) bases++;
-		if (type == 5 && tag == 0xff05) {
+		unsigned id = type == 5 ? vendor_id(tag, p, len) : 0;
+		if (id == ID_JSR1) {
+			bases++;
+			magic = len == 10 && !memcmp(p + 6, "JSR1", 4);
+		} else if (id == ID_JRT1) {
 			offers++;
-			driver = len==4 && !memcmp(p,"JRT1",4);
-		}
-		if (type == 5 && tag == 0xff01 && len == 4 && !memcmp(p, "JSR1", 4))
-			magic++;
-		if (type == 5 && tag == 0xff02) {
-			hints++;
-			full = len == 2 && read16(p) == JSR_FULL;
+			driver = len == 10 && !memcmp(p + 6, "JRT1", 4);
 		}
 		if (tag == 33 && (len != 4 || read16(p) || read16(p + 2)))
 			return 0;
@@ -192,8 +195,8 @@ int progress_response(const unsigned char *p, size_t n, unsigned type, unsigned 
 	}
 	if (type == 5) {
 		if (!timers) return 0;
-		*metrics = !magic ? 0 : magic == 1 && hints == 1 && full ? JSR_FULL : JSR_SHORT;
-		if (*metrics==JSR_FULL && bases==1 && offers==1 && driver) *metrics=JSR_DRIVER;
+		*metrics = bases == 1 && magic ? JSR_FULL : 0;
+		if (*metrics && offers == 1 && driver) *metrics = JSR_DRIVER;
 		*interval = timers > 20 ? 20 : timers;
 	}
 	return 1;

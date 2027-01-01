@@ -11,7 +11,7 @@ int main(int argc, char **argv)
 	FILE *vectors = fopen(argv[1], "r");
 	CHECK(vectors);
 	uint8_t data[2049] = {0}, buf[2058] = {0};
-	const uint32_t pen = 32473; /* RFC 5612 examples only */
+	const uint32_t pen = JISR_PEN;
 	CHECK(!vendor_element(buf, sizeof buf, pen, 3, data, 0));
 	CHECK(!vendor_element(buf, sizeof buf, pen, 3, data, 2049));
 	CHECK(!vendor_element(buf, 2057, pen, 3, data, 2048));
@@ -31,6 +31,14 @@ int main(int argc, char **argv)
 			unsigned byte;
 			CHECK(fscanf(vectors, "%2x", &byte) == 1 && packet[i] == byte);
 		}
+	}
+	CHECK(vendor_element(buf, sizeof buf, pen, ID_JST1, data, 1) == 11);
+	CHECK(vendor_id(VENDOR, buf + 4, 7) == ID_JST1 && !vendor_id(0xff06, buf + 4, 7));
+	CHECK(!vendor_id(VENDOR, buf + 4, 6));
+	for (int i = 4; i < 8; i++) {
+		buf[i] ^= 1;
+		CHECK(!vendor_id(VENDOR, buf + 4, 7));
+		buf[i] ^= 1;
 	}
 	char extra;
 	CHECK(fscanf(vectors, " %c", &extra) == EOF && !ferror(vectors));
