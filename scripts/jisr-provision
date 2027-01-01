@@ -1,0 +1,50 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# First activation only. Certificate material is preinstalled on this AP.
+set -eu
+umask 077
+test "$#" = 4
+case "$1" in check|activate) ;; *) exit 2 ;; esac
+dir=/tmp/jisr-pending
+# Hold the lock while working. A directory without an ID belongs to a helper
+# that was killed before it had anything pending.
+exec 8> /tmp/jisr.lock
+flock -n 8
+test -e "$dir/id" || rm -rf "$dir"
+mkdir "$dir"
+trap 'rm -rf "$dir"' EXIT
+trap 'exit 1' INT TERM HUP
+test "$(uci get jisr.main.enabled)" = 0
+test -z "$(uci changes jisr)"
+test -z "$(pidof jisrd || :)"
+for file in ca cert key; do
+	path=$(uci get "jisr.main.$file")
+	test -s "$path"
+done
+test "$1" = activate || exit 0
+jisrd --join "$2" "$3" "$4" "$(uci get jisr.main.ca)" \
+	"$(uci get jisr.main.cert)" "$(uci get jisr.main.key)"
+cp -p /etc/config/jisr "$dir/original"
+restore() {
+	/etc/init.d/jisr stop || :
+	uci revert jisr || :
+	cp -p "$dir/original" /etc/config/jisr
+	rm -rf "$dir"
+}
+trap restore EXIT
+uci set "jisr.main.controller=$2"
+uci set "jisr.main.dns_name=$3"
+uci set "jisr.main.serial=$4"
+uci set jisr.main.enabled=1
+uci commit jisr
+/etc/init.d/jisr start
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+	sleep 3
+	if jisr-health 2>/dev/null; then
+		/etc/init.d/jisr enable
+		trap - EXIT
+		rm -rf "$dir"
+		exit 0
+	fi
+done
+exit 1

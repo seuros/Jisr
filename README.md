@@ -9,6 +9,10 @@ session with a CAPWAP controller. Client traffic stays on the AP's local
 bridge. If the controller goes offline, `jisrd` reconnects without
 restarting Wi-Fi.
 
+The package also changes Wi-Fi settings safely, renews certificates and
+recovers stopped radios. You can run these tools yourself over SSH or let
+an authenticated controller request the supported changes.
+
 Tested on the TP-Link TL-WR902AC v3 and Archer C60 v2.
 
 ## Install on OpenWrt
@@ -39,7 +43,15 @@ jisrd --survey        # Channel survey data
 
 Jisr implements a subset of RFC 5415 and RFC 5416. Detailed radio reports
 require negotiated extensions. Manara is the only controller tested so far.
-The package does not include a backend for changing wireless settings.
+
+**A controller that passes authentication can change Wi-Fi settings.** It can
+rename the primary SSIDs and set the channel, width and transmit power of an
+idle radio. The AP checks each request and reverts it after 120 seconds unless
+the controller confirms it. Connect only to a controller you trust.
+
+Standard CAPWAP transmit power changes are off by default because the AP
+commits them without a separate confirmation. Set `jisr.main.standard_power`
+to `1` to allow them.
 
 Configure the controller to trust the AP's certificate. On the AP, set the
 clock and install the CA certificate, device certificate and private key.
@@ -66,12 +78,76 @@ uci set jisr.main.enabled='1'
 uci commit jisr
 /etc/init.d/jisr enable
 /etc/init.d/jisr restart
-/etc/init.d/jisr status
+jisr-health
 ```
 
 Optional discovery (`jisrd --discover 192.0.2.10 ap-01`) is unencrypted.
 Use a public identifier only. Discovery neither authenticates the controller
 nor enrolls the AP.
+
+## Change Wi-Fi settings
+
+Run these commands on the AP. `check` validates a change without applying it.
+`apply` reloads Wi-Fi and starts a 120-second timer. Test connectivity, then
+run `confirm` to save the change or `cancel` to undo it. If you do neither,
+the AP reverts. The exception is when something else edits the wireless
+configuration meanwhile: Jisr then leaves it for you to review. The first argument is an ID you choose, in lowercase hex.
+
+```sh
+jisr-manage check a1 radio0.channel=6
+jisr-manage apply a1 radio0.channel=6
+jisr-manage confirm a1
+```
+
+| Setting | Values |
+| --- | --- |
+| `radioN.channel` | 1, 6 or 11 on 2.4 GHz; 36 or 44 on 5 GHz |
+| `radioN.htmode` | `HT20` on 2.4 GHz; `VHT20`, `VHT40` or `VHT80` on 5 GHz |
+| `radioN.txpower` | 1 to 20 dBm |
+| `radioN.country` | The code in `jisr.main.country` |
+| `radioN.disabled` | 0 or 1, if `jisr.main.manage_radioN` is `1` |
+| `default_radioN.ssid` | Up to 32 letters, digits, spaces, `.`, `_` and `-` |
+| `default_radioN.hidden`, `.isolate` | 0 or 1 |
+| `default_radioN.security` | `psk2`, `sae-mixed` or `sae`; reads the passphrase from standard input |
+| `default_radioN.roam` | Four hex digits for the 802.11r mobility domain; needs full `wpad` |
+| `jisr_guestN.profile` | `VLAN.SECURITY.SSID` or `off`; reads the passphrase from standard input |
+
+`N` is 0 or 1. Radio numbering differs between boards, so check the band
+first. Follow your local channel and power limits. Jisr refuses an SSID that
+belongs to a network it does not manage, such as a rescue network.
+
+Keep wired access available. A reload can interrupt every SSID on the radio.
+Security and roaming changes need OpenWrt 25.12 or later, which uses `apk`.
+
+## Other tools on the AP
+
+| Command | Purpose |
+| --- | --- |
+| `jisr-health` | Check the controller session and both radios |
+| `jisr-report radios`, `clients`, `events` or `diagnose` | Report live state; client reports include MAC addresses |
+| `jisr-recovery revision` | Print the revision of the current wireless configuration |
+| `jisr-recovery snapshot REVISION` | Save that configuration |
+| `jisr-recovery restore SAVED CURRENT` | Apply its supported settings again and print an ID to confirm |
+| `jisr-provision` | Test the controller connection, then enable the service |
+| `jisr-identity renew` | Switch to the certificate in the unused slot (`ap` or `alternate`), or keep the old one if it fails |
+| `jisr-mobility` | Exchange neighbor reports and suggest a roam with 802.11v |
+| `jisr-upgrade` | Verify a signed OpenWrt image, then flash it |
+| `jisr-led locate` | Blink the LEDs on the two tested boards |
+
+`jisr-upgrade` needs your own `usign` public key in `/etc/jisr/firmware.pub`.
+**The 120-second rollback does not cover firmware upgrades.**
+
+These options in `/etc/config/jisr` are off unless you set them to `1`:
+
+| Option | Effect |
+| --- | --- |
+| `auto_enroll` | Enroll at boot using the configured controller and installed certificate |
+| `auto_renew` | Allow `jisr-identity renew-ready` to use a staged certificate |
+| `recover_radio0`, `recover_radio1` | Bring the radio back up if it stops while Ethernet is connected |
+| `manage_radio0`, `manage_radio1` | Allow `jisr-manage` to turn the radio on or off |
+| `mobility` | Allow neighbor reports and roaming suggestions |
+| `own_neighbors` | Allow Jisr to replace the whole neighbor list |
+| `guestVLAN`, such as `guest42` | Allow guest SSIDs on that VLAN, which you must create first |
 
 ## Build and test on Linux
 

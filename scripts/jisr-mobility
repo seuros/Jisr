@@ -1,0 +1,77 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# Exchange only hostapd-generated reports for explicitly managed primary BSSes.
+set -eu
+umask 077
+action=$1
+radio=$2
+case "$radio" in radio0|radio1) ;; *) exit 2 ;; esac
+section=default_$radio
+get() { uci get "wireless.$section.$1"; }
+test "$(get device)" = "$radio"
+test "$(get mode)" = ap
+test ! -d /tmp/jisr-pending
+test -z "$(uci changes wireless)"
+dev=$(wifi status "$radio" | jsonfilter -e "@.$radio.interfaces[@.section='$section'].ifname")
+case "$dev" in ''|*[!A-Za-z0-9_.-]*) exit 2 ;; esac
+obj=hostapd.$dev
+ssid=$(get ssid)
+net=$(get network)
+enc=$(get encryption)
+case "$ssid" in ''|*[!A-Za-z0-9_.-]*) exit 2 ;; esac
+case "$net" in ''|*[!A-Za-z0-9_.-]*) exit 2 ;; esac
+case "$enc" in psk2|sae|sae-mixed) ;; *) exit 2 ;; esac
+test "$ssid" = "$(ubus call "$obj" get_status | jsonfilter -e '@.ssid')"
+nr() {
+	case "$1" in ''|*[!a-fA-F0-9]*) exit 2 ;; esac
+	test "${#1}" -ge 26 && test "${#1}" -le 510 && test "$((${#1}%2))" = 0 || exit 2
+}
+own=$(ubus call "$obj" rrm_nr_get_own | jsonfilter -e '@.value[2]' | tr 'A-F' 'a-f')
+nr "$own"
+band=$(uci get "wireless.$radio.band")
+case "$band" in 2g|5g) ;; *) exit 2 ;; esac
+domain=off
+if test "$(uci -q get "wireless.$section.ieee80211r" || :)" = 1; then
+	domain=$(get mobility_domain)
+	case "$domain" in *[!a-fA-F0-9]*) exit 2 ;; esac
+	test "${#domain}" = 4
+fi
+profile=$ssid:$net:$enc:$domain
+clients=$(ubus call "$obj" get_clients)
+printf '%s\n' "$clients" | jsonfilter -e '@.clients' >/dev/null
+count=$(printf '%s\n' "$clients" | jsonfilter -e '@.clients[*].authorized' | awk '
+	/^true$/ {n++}
+	END {print n+0}')
+if test "$action" = report; then
+	printf '%s %s %s %s\n' "$profile" "$band" "$count" "$own"
+	exit 0
+fi
+test "$(uci get jisr.main.mobility)" = 1
+test "$3" = "$profile"
+target=$4
+nr "$target"
+bssid=$(printf '%.12s' "$target" | sed 's/../&:/g;s/:$//')
+test "$bssid" != "$(printf '%.12s' "$own" | sed 's/../&:/g;s/:$//')"
+case "$action" in
+	neighbor)
+		test "$(get rrm_neighbor_report)" = 1
+		# This method replaces the whole list; require exclusive ownership.
+		test "$(uci get jisr.main.own_neighbors)" = 1
+		ubus call "$obj" rrm_nr_set "{\"list\":[[\"$bssid\",\"$ssid\",\"$target\"]]}" ;;
+	suggest)
+		test "$(get bss_transition)" = 1
+		case "$5" in *[!0-9a-f:]*) exit 2 ;; esac
+		printf '%s\n' "$5" | grep -Eq '^[0-9a-f][02468ace](:[0-9a-f]{2}){5}$'
+		test "$(printf '%s\n' "$clients" | jsonfilter -e "@.clients['$5'].authorized")" = true
+		ubus -v list "$obj" | grep -q '"bss_transition_request"'
+		read -r now _ < /proc/uptime
+		now=${now%.*}
+		stamp=/tmp/jisr-steer-$radio
+		mkdir "$stamp.lock"
+		trap 'rmdir "$stamp.lock"' EXIT
+		if test -f "$stamp"; then test "$((now - $(cat "$stamp")))" -ge 120; fi
+		echo "$now" > "$stamp"
+		ubus call "$obj" bss_transition_request \
+			"{\"addr\":\"$5\",\"neighbors\":[\"$target\"],\"validity_period\":30,\"disassociation_imminent\":false}" ;;
+	*) exit 2 ;;
+esac

@@ -1,0 +1,70 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+set -eu
+read -r board </tmp/sysinfo/board_name
+case $board in
+	tplink,tl-wr902ac-v3) leds="green:lan green:power green:usb green:wan green:wlan green:wps" ;;
+	# Leave the netdev activity trigger on green:wan untouched.
+	tplink,archer-c60-v2) leds="green:lan green:power amber:wan green:wlan5g green:wps" ;;
+	*) exit 1 ;;
+esac
+cd /sys/class/leds
+exec 9>/var/lock/jisr-led.lock
+flock 9
+
+timer() {
+	echo timer >"$1/trigger"
+	echo "$2" >"$1/delay_on"
+	echo "$2" >"$1/delay_off"
+}
+
+restore() {
+	trap '' INT TERM HUP
+	set +e
+	failed=0
+	while read -r path value; do
+		echo "$value" >"$path" || failed=1
+	done <"$snapshot"
+	rm -f "$snapshot"
+	if [ "$failed" = 1 ]; then exit 1; fi
+}
+
+case ${1:-} in
+	discovering) timer green:wps 650 ;;
+	authenticating) timer green:wps 125 ;;
+	lost) echo heartbeat >green:wps/trigger ;;
+	adopted|unmanaged)
+		echo none >green:wps/trigger
+		if [ "$1" = adopted ]; then echo 1; else echo 0; fi >green:wps/brightness
+		;;
+	locate)
+		snapshot=$(mktemp)
+		trap 'rm -f "$snapshot"' EXIT
+		trap 'exit 1' INT TERM HUP
+		for d in $leds; do
+			read -r triggers <"$d/trigger"
+			active=${triggers#*\[}
+			active=${active%%\]*}
+			echo "$d/trigger $active"
+			case $active in
+				none) attrs=brightness ;;
+				timer) attrs="delay_on delay_off" ;;
+				switch0) attrs="mode speed_mask port_mask" ;;
+				usbport) attrs="ports/*" ;;
+				phy*tpt|heartbeat|default-on) attrs="" ;;
+				*) echo "Unsupported trigger: $active" >&2; exit 1 ;;
+			esac
+			for attr in $attrs; do
+				for path in "$d"/$attr; do
+					[ -f "$path" ] || continue
+					read -r value <"$path"
+					echo "$path $value"
+				done
+			done
+		done >"$snapshot"
+		trap restore EXIT
+		for d in $leds; do timer "$d" 250; done
+		sleep 10
+		;;
+	*) echo "Usage: jisr-led discovering|authenticating|adopted|lost|unmanaged|locate" >&2; exit 2 ;;
+esac

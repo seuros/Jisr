@@ -2,11 +2,11 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=jisr
-PKG_VERSION:=0.52.0
+PKG_VERSION:=0.53.0
 PKG_RELEASE:=1
 PKG_LICENSE:=BSD-3-Clause
 JISR_ROOT:=$(realpath $(CURDIR)/../..)
-PKG_FILE_DEPENDS:=$(JISR_ROOT)/src
+PKG_FILE_DEPENDS:=$(JISR_ROOT)/src $(JISR_ROOT)/scripts
 
 include $(INCLUDE_DIR)/package.mk
 
@@ -14,7 +14,7 @@ define Package/jisr
   SECTION:=net
   CATEGORY:=Network
   TITLE:=Jisr CAPWAP agent
-  DEPENDS:=+libmbedtls
+  DEPENDS:=+libmbedtls +iw +usign
 endef
 
 define Package/jisr/conffiles
@@ -36,6 +36,15 @@ endef
 define Package/jisr/install
 	$(INSTALL_DIR) $(1)/usr/sbin $(1)/etc/init.d $(1)/etc/config
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/jisrd $(1)/usr/sbin/
+	$(INSTALL_BIN) $(JISR_ROOT)/scripts/jisr-led $(1)/usr/sbin/
+	$(INSTALL_BIN) $(JISR_ROOT)/scripts/jisr-manage $(1)/usr/sbin/
+	$(INSTALL_BIN) $(JISR_ROOT)/scripts/jisr-upgrade $(1)/usr/sbin/
+	$(INSTALL_BIN) $(JISR_ROOT)/scripts/jisr-provision $(1)/usr/sbin/
+	$(INSTALL_BIN) $(JISR_ROOT)/scripts/jisr-health $(1)/usr/sbin/
+	$(INSTALL_BIN) $(JISR_ROOT)/scripts/jisr-report $(1)/usr/sbin/
+	$(INSTALL_BIN) $(JISR_ROOT)/scripts/jisr-identity $(1)/usr/sbin/
+	$(INSTALL_BIN) $(JISR_ROOT)/scripts/jisr-recovery $(1)/usr/sbin/
+	$(INSTALL_BIN) $(JISR_ROOT)/scripts/jisr-mobility $(1)/usr/sbin/
 	$(INSTALL_BIN) ./jisr.init $(1)/etc/init.d/jisr
 	$(INSTALL_CONF) ./jisr.config $(1)/etc/config/jisr
 endef

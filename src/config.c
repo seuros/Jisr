@@ -20,7 +20,7 @@ int config_offer(const unsigned char *p, size_t n)
 		}
 		i += 4+len;
 	}
-	return seen ? JSC1 | (radio == 1 ? JRC2 : 0) : 0;
+	return seen ? CAN_SSID | (radio == 1 ? CAN_RADIO : 0) : 0;
 }
 
 static unsigned transition(struct transaction *t, uint32_t id, unsigned op,
@@ -56,13 +56,13 @@ int config_request(struct transaction *t, unsigned char *p, size_t n, int64_t no
 {
 	if (n < 38 || n > 69 || memcmp(p, (unsigned char[12]){0,16,[11]=7}, 12) ||
 	    p[13] || p[14] != n-13 || p[15] || p[18] || p[19] != n-20 ||
-	    !(t->capabilities & JSC1)) return 0;
+	    !(t->capabilities & CAN_SSID)) return 0;
 	unsigned kind = vendor_id(256u*p[16] + p[17], p+20, n-20);
 	uint32_t id = (uint32_t)p[30]<<24 | (uint32_t)p[31]<<16 | p[32]<<8 | p[33];
 	unsigned op = p[34];
 	struct target target = {0};
 	int valid;
-	if (kind == ID_JRC2 && n == 40 && (t->capabilities & JRC2) && !memcmp(p+26,"JRC2",4)) {
+	if (kind == ID_JRC2 && n == 40 && (t->capabilities & CAN_RADIO) && !memcmp(p+26,"JRC2",4)) {
 		target.phy = p[35];
 		target.band = p[36];
 		unsigned ch = target.channel = p[37];

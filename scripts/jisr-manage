@@ -1,0 +1,371 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+set -eu
+umask 077
+dir=/tmp/jisr-pending
+delta=/tmp/.uci/wireless
+action=$1
+shift
+
+id=$1
+shift
+case "$id" in ''|*[!a-f0-9]*) exit 2 ;; esac
+
+digest() {
+	sha256sum /etc/config/wireless
+	sha256sum < "${1:-$delta}"
+}
+
+# One-shot procd service. procd kills everything jisrd leaves behind when it
+# exits, so a child of the agent could not revert after a crash or upgrade.
+watchdog() { ubus call service "$1" "{\"name\":\"jisr-rollback-$id\"${2:-}}"; }
+
+# The kernel releases the lock when its holder dies. A killed confirm or
+# cancel can therefore never stop the watchdog from reverting.
+lock() {
+	exec 9< "$dir/id"
+	flock 9
+	test "$(cat "$dir/id")" = "$id"
+}
+
+unchanged() {
+	test "$(digest)" = "$(cat "$dir/digest")" || {
+		echo "Concurrent UCI change; review pending wireless manually" >&2
+		exit 1
+	}
+}
+
+finish() {
+	rm -rf "$dir"
+	watchdog delete || :
+}
+
+field() { jsonfilter -i "$dir/status" -e "@.$1"; }
+
+radio_ready() {
+	test "$(field "$1.up")" = true
+	test "$(field "$1.pending")" = false
+}
+
+# Live driver state. Zero leaves the channel and width, or the power, unchecked.
+verify_iw() {
+	iw dev "$1" info > "$dir/live"
+	awk -v phy="$2" -v ch="$3" -v w="$4" -v dbm="$5" '
+		$1=="wiphy" { ids++; mapped=(NF==2 && $2 ~ /^[01]$/ && $2==phy) }
+		$1=="type" { types++; ap=(NF==2 && $2=="AP") }
+		$1=="channel" { channels++; tuned=($2==ch && $5=="width:" && $6==w && $7 ~ /^MHz,?$/) }
+		$1=="txpower" {
+			readings++
+			match_power=(NF==3 && $3=="dBm" && $2 ~ /^[0-9]+([.]0+)?$/ && $2==dbm)
+		}
+		END { exit !(ids==1 && mapped && types==1 && ap &&
+			(!ch || (channels==1 && tuned)) && (!dbm || (readings==1 && match_power))) }' "$dir/live"
+}
+
+case "$action" in
+	verify)
+		test "$(cat "$dir/id")" = "$id"
+		checked=0
+		while read -r kind radio dev phy channel width dbm extra; do
+			case "$kind" in
+				plain) test -z "$radio" ;;
+				radio)
+					test -n "$dbm"
+					test -z "$extra"
+					# The reload is asynchronous; let netifd finish first.
+					wifi status "$radio" > "$dir/status"
+					radio_ready "$radio"
+					verify_iw "$dev" "$phy" "$channel" "$width" "$dbm" ;;
+				*) exit 1 ;;
+			esac
+			checked=1
+		done < "$dir/applied"
+		test "$checked" = 1
+		exit 0 ;;
+	watch)
+		trap 'watchdog delete || :' EXIT
+		touch "$dir/$id.ready"
+		sleep 120
+		test -f "$dir/id" || exit 0
+		lock
+		# Empty if a confirm or cancel died half way. Reload either way.
+		if test -s "$delta"; then
+			unchanged
+			uci revert wireless
+		fi
+		wifi reload
+		rm -rf "$dir"
+		exit 0 ;;
+	cancel)
+		test -f "$dir/applied"
+		lock
+		unchanged
+		uci revert wireless
+		wifi reload
+		finish
+		exit 0 ;;
+	confirm)
+		# Before taking the lock: a stalled driver query must not delay rollback.
+		tries=5
+		until "$0" verify "$id"; do
+			tries=$((tries - 1))
+			test "$tries" -gt 0
+			sleep 1
+		done
+		lock
+		unchanged
+		uci commit wireless
+		finish
+		exit 0 ;;
+	check|apply) ;;
+	*) exit 2 ;;
+esac
+
+test "$#" -gt 0
+# Hold the lock while working. A directory without an ID belongs to a helper
+# that was killed before it had anything pending.
+exec 8> /tmp/jisr.lock
+flock -n 8
+test -e "$dir/id" || rm -rf "$dir"
+mkdir "$dir"
+trap 'rm -rf "$dir"' EXIT
+test ! -s "$delta"
+changes=$(uci changes wireless)
+test -z "$changes"
+cp /etc/config/wireless "$dir/wireless"
+revision=$(sha256sum "$dir/wireless")
+revision=${revision%% *}
+case "$1" in
+	revision) test "$action" = check; shift; echo "$revision" ;;
+	*=*) ;;
+	*) test "$action" = apply; test "$1" = "$revision"; shift ;;
+esac
+test "$#" -gt 0
+stage() { uci -c "$dir" -P "$dir/changes" "$@"; }
+mkdir "$dir/changes"
+: > "$dir/verify"
+jrc=0
+# Resolve the kernel PHY from live netifd interfaces, never UCI numbering.
+# Restrict remote changes to an idle, single-BSS radio with a fixed channel.
+case "$1" in
+jrc2:*)
+	test "$#" = 1
+	IFS=: read -r tag phy band channel width power <<EOF
+$1
+EOF
+	test "$tag" = jrc2
+	case "$phy:$band" in [01]:[25]) ;; *) exit 2 ;; esac
+	case "$band:$channel" in 2:1|2:6|2:11|5:36|5:44|[25]:0) ;; *) exit 2 ;; esac
+	case "$power" in [0-9]|1[0-9]|20) ;; *) exit 2 ;; esac
+	test "$channel:$width:$power" != 0:0:0
+	wifi status > "$dir/status"
+	radio=
+	for candidate in radio0 radio1; do
+		for dev in $(field "$candidate.interfaces[*].ifname"); do
+			index=$(cat "/sys/class/net/$dev/phy80211/index")
+			test "$index" = "$phy" || continue
+			test -z "$radio"
+			radio=$candidate
+			iface=$dev
+		done
+	done
+	test -n "$radio"
+	radio_ready "$radio"
+	test "$(field "$radio.interfaces[*].section")" = "default_$radio"
+	test "$(uci get "wireless.default_$radio.device")" = "$radio"
+	test "$(uci get "wireless.$radio.band")" = "${band}g"
+	current=$(uci get "wireless.$radio.channel")
+	mode=$(uci get "wireless.$radio.htmode")
+	case "$band:$mode" in
+		2:HT20|5:VHT20) live=20 ;;
+		5:VHT40) live=40 ;;
+		5:VHT80) live=80 ;;
+		*) exit 2 ;;
+	esac
+	case "$band:$current" in 2:[1-9]|2:1[0-4]|5:[3-9][0-9]|5:1[0-9][0-9]) ;; *) exit 2 ;; esac
+	verify_iw "$iface" "$phy" "$current" "$live" 0
+	iw dev "$iface" station dump > "$dir/stations"
+	test ! -s "$dir/stations"
+	target=$channel
+	test "$target" != 0 || target=$current
+	wide=$width
+	test "$wide" != 0 || wide=$live
+	case "$band:$target" in 2:1|2:6|2:11|5:36|5:44) ;; *) exit 2 ;; esac
+	# Require an unrestricted frequency and sufficient power on every
+	# 20 MHz subchannel. Unknown iw formats fail closed.
+	iw phy "phy$phy" info > "$dir/limits"
+	first=$target
+	test "$wide" != 80 || first=36
+	awk -v first="$first" -v w="$wide" -v p="$power" '
+		$1=="*" && $3=="MHz" && NF==6 && $5 ~ /^\([0-9]+([.][0-9]+)?$/ && $6=="dBm)" {
+			if (substr($5,2)+0 >= p) ok[$4]=1
+		}
+		END { for (i=0;i<w/20;i++) if (!ok["[" (first+4*i) "]"]) exit 1 }' "$dir/limits"
+	set --
+	if test "$channel" != 0; then set -- "$radio.channel=$channel"; fi
+	if test "$width" != 0; then set -- "$@" "$radio.htmode=VHT$width"; fi
+	if test "$power" != 0; then set -- "$@" "$radio.txpower=$power"; fi
+	echo "radio $radio $iface $phy $target $wide $power" > "$dir/verify"
+	jrc=1
+	;;
+esac
+# Never take the name of a network this agent does not manage, such as a
+# rescue SSID. Clients would join whichever one answers.
+unclaimed() {
+	uci show wireless | sed -n 's/^wireless[.]\(.*\)[.]ssid=.*/\1/p' > "$dir/networks"
+	while read -r net; do
+		case "$net:$(uci -q get "wireless.$net.mode"):$(uci -q get "wireless.$net.jisr_owned")" in
+			default_radio[01]:ap:*|jisr_guest[01]:ap:1) ;;
+			*) test "$(uci get "wireless.$net.ssid")" != "$1" ;;
+		esac
+	done < "$dir/networks"
+}
+secure_bss() {
+	case "$section" in jisr_guest*) scope=guest ;; *) scope=primary ;; esac
+	if test -n "$credential_scope"; then test "$credential_scope" = "$scope"; fi
+	credential_scope=$scope
+	case "$1" in
+		psk2) pmf=0 ;;
+		sae-mixed) pmf=1 ;;
+		sae) pmf=2 ;;
+		*) exit 2 ;;
+	esac
+	if test "$pmf" != 0; then
+		apk info 2>/dev/null | grep -Eq '^wpad(-basic)?-(mbedtls|openssl|wolfssl)$'
+	fi
+	# A single rotation can update both bands. Never pass the key in argv.
+	if test -z "$passphrase"; then
+		IFS= read -r passphrase
+		case "$passphrase" in *[!A-Za-z0-9_.@%+-]*) exit 2 ;; esac
+		test "${#passphrase}" -ge 12
+		test "${#passphrase}" -le 63
+	fi
+	stage set "wireless.$section.encryption=$1"
+	stage set "wireless.$section.ieee80211w=$pmf"
+	printf "set wireless.%s.key='%s'\n" "$section" "$passphrase" | stage batch
+}
+passphrase=
+credential_scope=
+for change in "$@"; do
+	case "$change" in
+		default_radio[01].ssid=*) ;;
+		*[!a-zA-Z0-9_.=-]*) exit 2 ;;
+	esac
+	key=${change%%=*}
+	value=${change#*=}
+	test "$key" != "$change"
+	section=${key%%.*}
+	case "$section" in
+		radio0|radio1)
+			band=$(uci get "wireless.$section.band")
+			case "$band:${key#*.}:$value" in
+				2g:channel:1|2g:channel:6|2g:channel:11|5g:channel:36|5g:channel:44) ;;
+				2g:htmode:HT20|5g:htmode:VHT20|5g:htmode:VHT40|5g:htmode:VHT80) ;;
+				[25]g:country:[A-Z][A-Z])
+					test "$value" = "$(uci get jisr.main.country)" ;;
+				[25]g:disabled:[01])
+					test "$(uci get "jisr.main.manage_$section")" = 1
+					test "$(cat /sys/class/net/eth0/carrier)" = 1
+					if test "$value" = 1; then
+						other=radio0
+						if test "$section" = radio0; then other=radio1; fi
+						test "$(stage get "wireless.$other.disabled" 2>/dev/null || echo 0)" = 0
+					fi ;;
+				[25]g:txpower:[1-9]|[25]g:txpower:1[0-9]|[25]g:txpower:20)
+					if test "$jrc" = 0; then
+						dev=$(wifi status "$section" | jsonfilter -e "@.$section.interfaces[*].ifname")
+						case "$dev" in ''|*[!a-zA-Z0-9_.-]*) exit 2 ;; esac
+						idx=$(cat "/sys/class/net/$dev/phy80211/index")
+						echo "radio $section $dev $idx 0 0 $value" >> "$dir/verify"
+					fi ;;
+				*) exit 2 ;;
+			esac
+			stage set "wireless.$key=$value"
+			continue ;;
+		jisr_guest0|jisr_guest1)
+			# Site administrators pre-provision isolated guest VLANs.
+			test "${key#*.}" = profile
+			case "$value" in
+				off) test "$(uci get "wireless.$section.jisr_owned")" = 1
+					stage delete "wireless.$section"; continue ;;
+				*.*.*) ;;
+				*) exit 2 ;;
+			esac
+			vid=${value%%.*}
+			rest=${value#*.}
+			mode=${rest%%.*}
+			name=${rest#*.}
+			case "$vid" in ''|0*|*[!0-9]*) exit 2 ;; esac
+			test "$vid" -le 4094
+			case "$name" in ''|*[!A-Za-z0-9_.-]*) exit 2 ;; esac
+			test "${#name}" -le 32
+			unclaimed "$name"
+			net="guest$vid"
+			test "$(uci get "jisr.main.$net")" = 1
+			test "$(uci get "network.$net")" = interface
+			test "$(uci get "network.$net.device")" = "br-lan.$vid"
+			if uci -q get "wireless.$section" >/dev/null; then
+				test "$(uci get "wireless.$section.jisr_owned")" = 1
+			fi
+			stage set "wireless.$section=wifi-iface"
+			for opt in jisr_owned=1 mode=ap isolate=1 "device=radio${section#jisr_guest}" \
+				"network=$net" "ssid=$name"; do
+				stage set "wireless.$section.$opt"
+			done
+			secure_bss "$mode"
+			continue ;;
+		default_radio0|default_radio1) test "$(uci get wireless."$section".mode)" = ap ;;
+		*) exit 2 ;;
+	esac
+	case "${key#*.}:$value" in
+		security:*)
+			test "$(uci get "wireless.$section.device")" = "${section#default_}"
+			secure_bss "$value"
+			continue ;;
+		ssid:*)
+			case "$value" in ''|' '*|*' '|*[!a-zA-Z0-9_.\ -]*) exit 2 ;; esac
+			test "${#value}" -le 32
+			unclaimed "$value"
+			test "$(uci get "wireless.$section.device")" = "${section#default_}"
+			test "$(uci get "wireless.$section")" = wifi-iface ;;
+		hidden:0|hidden:1|isolate:0|isolate:1) ;;
+		roam:????)
+			case "$value" in *[!a-fA-F0-9]*) exit 2 ;; esac
+			apk info 2>/dev/null | grep -Eq '^wpad(-mbedtls|-openssl|-wolfssl)?$' ||
+				{ echo "Full wpad required for k/v/r" >&2; exit 1; }
+			test "$(uci get "wireless.$section.encryption")" = psk2
+			for option in ieee80211k=1 rrm_neighbor_report=1 rrm_beacon_report=1 \
+				bss_transition=1 ieee80211r=1 ft_over_ds=0 ft_psk_generate_local=1 \
+				"mobility_domain=$value"; do
+				stage set "wireless.$section.$option"
+			done
+			continue ;;
+		*) exit 2 ;;
+	esac
+	stage set "wireless.$key=$value"
+done
+test "$action" = apply || exit 0
+cmp "$dir/wireless" /etc/config/wireless
+test ! -s "$delta"
+test -s "$dir/changes/wireless"
+watchdog set ",\"instances\":{\"watch\":{\"command\":[\"$0\",\"watch\",\"$id\"]}}"
+sleep 1
+test -f "$dir/$id.ready"
+mkdir -p /tmp/.uci
+cp "$dir/changes/wireless" "$dir/new"
+test ! -s "$delta"
+cmp "$dir/wireless" /etc/config/wireless
+digest "$dir/new" > "$dir/digest"
+# From here on the watchdog owns the cleanup.
+echo "$id" > "$dir/id"
+if test "$jrc" = 1; then
+	iw dev "$iface" station dump > "$dir/stations"
+	test ! -s "$dir/stations"
+fi
+if test ! -s "$dir/verify"; then echo plain > "$dir/verify"; fi
+mv "$dir/verify" "$dir/applied"
+trap - EXIT
+# Last, so that a failure above means nothing was published.
+mv "$dir/new" "$delta"
+# Confirm checks the outcome, and the watchdog reverts without it.
+wifi reload || :

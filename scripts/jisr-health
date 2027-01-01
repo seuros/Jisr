@@ -1,0 +1,12 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+set -eu
+read -r pid stamp interval endpoint < /var/run/jisr.status
+test "$pid" = "$(pidof jisrd)"
+read -r uptime rest < /proc/uptime
+age=$((${uptime%.*} - stamp))
+test "$age" -ge 0 && test "$age" -le "$((interval + 10))" || exit 1
+echo "controller=$endpoint age_s=$age"
+metrics=$(jisrd --metrics)
+echo "$metrics"
+test "$(echo "$metrics" | grep -c '^phy[01] up ')" = 2

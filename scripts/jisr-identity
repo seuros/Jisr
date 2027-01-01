@@ -1,0 +1,69 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+# Activate only site-issued material already placed on this AP.
+set -eu
+umask 077
+get() { uci get "jisr.main.$1"; }
+# Stock OpenWrt has no stat.
+private() { test "$(ls -ln "$1" | awk '{ print $1, $3 }')" = "-rw------- 0"; }
+case "$1" in
+	enroll)
+		test "$(get auto_enroll)" = 1
+		exec jisr-provision activate "$(get controller)" "$(get dns_name)" "$(get serial)" ;;
+	renew|renew-ready) ;;
+	*) exit 2 ;;
+esac
+dir=/tmp/jisr-pending
+# Hold the lock while working. A directory without an ID belongs to a helper
+# that was killed before it had anything pending.
+exec 8> /tmp/jisr.lock
+flock -n 8
+test -e "$dir/id" || rm -rf "$dir"
+mkdir "$dir"
+trap 'rm -rf "$dir"' EXIT
+trap 'exit 1' INT TERM HUP
+test "$(get enabled)" = 1
+test -z "$(uci changes jisr)"
+case "$(get cert)" in
+	/etc/jisr/ap.pem) next=/etc/jisr/alternate ;;
+	/etc/jisr/alternate.pem) next=/etc/jisr/ap ;;
+	*) exit 2 ;;
+esac
+test -s "$next.pem"
+test -s "$next.key"
+private "$next.key"
+if test "$1" = renew-ready; then
+	# An issuer stages a matching certificate and atomically publishes
+	# its checksum last. Never alternate slots on a periodic timer alone.
+	test "$(get auto_renew)" = 1
+	private "$next.ready"
+	hash=$(sha256sum "$next.pem")
+	test "$(cat "$next.ready")" = "${hash%% *}"
+	mv "$next.ready" "$dir/consumed"
+fi
+cp -p /etc/config/jisr "$dir/original"
+restore() {
+	/etc/init.d/jisr stop || :
+	uci revert jisr || :
+	cp -p "$dir/original" /etc/config/jisr
+	/etc/init.d/jisr start
+	rm -rf "$dir"
+}
+trap restore EXIT
+/etc/init.d/jisr stop
+rm -f /var/run/jisr.status
+jisrd --join "$(get controller)" "$(get dns_name)" "$(get serial)" \
+	"$(get ca)" "$next.pem" "$next.key"
+uci set "jisr.main.cert=$next.pem"
+uci set "jisr.main.key=$next.key"
+/etc/init.d/jisr start
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+	sleep 3
+	if jisr-health >/dev/null; then
+		uci commit jisr
+		trap - EXIT
+		rm -rf "$dir"
+		exit 0
+	fi
+done
+exit 1

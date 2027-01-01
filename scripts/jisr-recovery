@@ -1,0 +1,87 @@
+#!/bin/sh
+# SPDX-License-Identifier: BSD-3-Clause
+set -eu
+umask 077
+dir=/tmp/jisr-pending
+saved=/etc/jisr/snapshot
+revision() {
+	hash=$(sha256sum /etc/config/wireless)
+	echo "${hash%% *}"
+}
+case "$1" in
+	monitor)
+		while :; do
+			sleep 60
+			for radio in radio0 radio1; do
+				if test "$(uci -q get "jisr.main.recover_$radio")" = 1; then
+					"$0" recover "$radio" || :
+				fi
+			done
+		done ;;
+	revision) revision; exit ;;
+	snapshot|restore|recover) ;;
+	*) exit 2 ;;
+esac
+# Hold the lock while working. A directory without an ID belongs to a helper
+# that was killed before it had anything pending.
+exec 8> /tmp/jisr.lock
+flock -n 8
+test -e "$dir/id" || rm -rf "$dir"
+mkdir "$dir"
+trap 'rm -rf "$dir"' EXIT
+test -z "$(uci changes wireless)"
+case "$1" in
+	snapshot)
+		mkdir -p "$saved"
+		id=$(revision)
+		test "$id" = "$2"
+		cp /etc/config/wireless "$saved/new"
+		chmod 600 "$saved/new"
+		echo "$id  $saved/new" | sha256sum -c - >/dev/null
+		mv "$saved/new" "$saved/wireless"
+		echo "$id" ;;
+	restore)
+		# Validate the operator's saved and current revisions. Stage only
+		# the managed subset via the same watchdog as ordinary applies.
+		current=$3
+		test "$(revision)" = "$current"
+		test "$(sha256sum "$saved/wireless")" = "$2  $saved/wireless"
+		set --
+		for i in 0 1; do
+			for k in radio$i.channel radio$i.htmode radio$i.txpower \
+				default_radio$i.ssid default_radio$i.hidden default_radio$i.isolate; do
+				v=$(uci -q -c "$saved" get "wireless.$k") || continue
+				if test "$v" != "$(uci -q get "wireless.$k" || :)"; then
+					set -- "$@" "$k=$v"
+				fi
+			done
+		done
+		test "$#" -gt 0 || { echo no-managed-difference; exit 0; }
+		id=$(tr -d - < /proc/sys/kernel/random/uuid)
+		rmdir "$dir"
+		trap - EXIT
+		flock -u 8
+		jisr-manage apply "$id" "$current" "$@"
+		echo "pending=$id" ;;
+	recover)
+		# Explicitly authorized wired APs only. Never restart for an
+		# expired controller session, missing samples or a disabled radio.
+		case "$2" in radio0|radio1) radio=$2 ;; *) exit 2 ;; esac
+		for sample in 1 2 3; do
+			if test "$sample" != 1; then sleep 2; fi
+			test "$(uci get "jisr.main.recover_$radio")" = 1
+			test "$(uci -q get "wireless.$radio.disabled" || echo 0)" = 0
+			test "$(cat /sys/class/net/eth0/carrier)" = 1
+			wifi status "$radio" > "$dir/status"
+			test "$(jsonfilter -i "$dir/status" -e "@.$radio.up")" = false
+			test "$(jsonfilter -i "$dir/status" -e "@.$radio.pending")" = false
+			test "$(jsonfilter -i "$dir/status" -e "@.$radio.disabled")" = false
+		done
+		read -r now _ < /proc/uptime
+		now=${now%.*}
+		stamp=/tmp/jisr-last-$radio
+		if test -f "$stamp"; then test "$((now - $(cat "$stamp")))" -ge 1800; fi
+		test -z "$(uci changes wireless)"
+		echo "$now" > "$stamp"
+		wifi up "$radio" ;;
+esac

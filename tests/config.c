@@ -10,7 +10,7 @@ int manage(struct transaction *t, unsigned op)
 	calls++;
 	return fail_confirm && op == 3;
 }
-static struct transaction t = {.capabilities = JSC1};
+static struct transaction t = {.capabilities = CAN_SSID};
 static int tune(unsigned id, unsigned op, unsigned phy, unsigned band, unsigned ch, unsigned width, unsigned power)
 {
 	unsigned char p[] = {0,16,[11]=7,42,0,27,0,0,37,0,20,0,1,10,221,0,8,'J','R','C','2',
@@ -47,14 +47,14 @@ int main(void)
 	CHECK(send_op(1,2,6)==2 && !send_op(2,1,7) && !send_op(2,2,8));
 	CHECK(send_op(2,3,120008)==5 && !send_op(3,1,120010));
 	CHECK(!send_op(3,2,120011) && !send_op(3,4,120012) && send_op(3,3,120013)==2);
-	t = (struct transaction){.capabilities=JSC1};
+	t = (struct transaction){.capabilities=CAN_SSID};
 	CHECK(radio(1,1,0,2,6,15)==-1);
 	unsigned char both[58]={0,16,[16]=0,37,0,10,0,1,10,221,0,3,'J','S','C','1',
 		0,37,0,10,0,1,10,221,0,8,'J','R','C','2'};
 	memcpy(both+44,both+30,14);
-	CHECK(config_offer(both,58)==JSC1);
+	CHECK(config_offer(both,58)==CAN_SSID);
 	both[41]='X';
-	CHECK(config_offer(both,44)==JSC1);
+	CHECK(config_offer(both,44)==CAN_SSID);
 	both[41]='R';
 	CHECK(!config_offer(both+14,30));
 	t.capabilities=config_offer(both,44);

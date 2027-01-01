@@ -40,7 +40,7 @@ size_t power_request(struct power *s, const struct transaction *pending,
 	unsigned band = phy > 1 ? 0 : hw.radio[phy] == 13 ? 2 : hw.radio[phy] == 10 ? 5 : 0;
 	int busy = pending->phase == APPLY && now < pending->expires;
 	unsigned result = REJECTED;
-	if (s->allowed && (pending->capabilities & JRC2) && !busy && band && dbm) {
+	if (s->allowed && (pending->capabilities & CAN_RADIO) && !busy && band && dbm) {
 		struct transaction t = {.limit = STEP_SECONDS,
 			.target = {.phy=phy, .band=band, .power=dbm}};
 		int err = set_power(&t);

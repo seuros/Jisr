@@ -21,7 +21,7 @@ int manage(struct transaction *t, unsigned op)
 }
 
 static uint8_t v[6][24], p[32];
-static struct transaction idle = {.capabilities=JSC1|JRC2};
+static struct transaction idle = {.capabilities=CAN_SSID|CAN_RADIO};
 static size_t ask(struct power *s, unsigned i, size_t n)
 {
 	*calls = 0;
@@ -50,8 +50,8 @@ int main(int argc, char **argv)
 	struct power off = {0};
 	REQUIRE(ask(&off,0,24) == 24 && p[23] == 12 && !*calls);
 	s = (struct power){.allowed=1};
-	struct transaction pending = {.capabilities=JSC1|JRC2, .phase=APPLY, .expires=120000};
-	struct transaction basic = {.capabilities=JSC1};
+	struct transaction pending = {.capabilities=CAN_SSID|CAN_RADIO, .phase=APPLY, .expires=120000};
+	struct transaction basic = {.capabilities=CAN_SSID};
 	memcpy(p,v[0],24);
 	REQUIRE(power_request(&s,&basic,p,24,0) == 24 && p[23] == 12 && !*calls);
 	s = (struct power){.allowed=1};
